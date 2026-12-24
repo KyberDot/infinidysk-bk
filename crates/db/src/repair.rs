@@ -8,7 +8,8 @@ use sqlx::Connection as _;
 use uuid::Uuid;
 
 use crate::{
-    DELETE_UNUSED_BLOB, Db, Error, Ordering, Pool, RELEASE_NZB, now_ms, on, repair_jobs::Claim,
+    DELETE_UNUSED_BLOB, Db, Error, Ordering, Pool, RELEASE_NZB, now_ms, on,
+    repair_jobs::{Claim, Settlement, WAKE_ITEMS, close_claim},
 };
 
 /// Bound the descriptors held for one atomic publication.
@@ -71,6 +72,17 @@ const REPAIRED_METADATA: &str = "UPDATE blobs SET data = $2, generation = genera
      WHERE id = $1 AND generation = $3 \
      AND EXISTS (SELECT 1 FROM items i JOIN blobs n ON n.id = i.nzb_blob \
      WHERE i.id = $4 AND i.meta_blob = $1 AND n.id = $5 AND n.generation = $6)";
+
+/// The state of claim `$1`/`$2` while it still repairs NZB `$3` at generation `$4`.
+const CLAIM_STATE: &str = "SELECT state FROM repair_jobs WHERE id = $1 AND claim_generation = $2 \
+     AND nzb_blob = $3 AND generation = $4 AND verify_only = FALSE";
+
+const SETTLE_CLAIM: &str = "UPDATE repair_jobs SET state = $3, reason = $4, outcome = 0, \
+     verified_bytes = $5, transferred_bytes = $6, stored_bytes = $7, completed_requests = $8, \
+     missing_requests = $9, updated_at = $10, next_at = $10, \
+     duration_ms = duration_ms + CASE WHEN started_at IS NULL OR started_at > $10 THEN 0 \
+     ELSE $10 - started_at END, started_at = NULL \
+     WHERE id = $1 AND claim_generation = $2 AND state = 1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
@@ -536,6 +548,32 @@ impl Db {
             .bind(item.0).bind(meta.0).bind(nzb.0).fetch_optional(pool).await?))
     }
 
+    /// Ranges that a queue retry must place before checking the original listing.
+    /// The reader still verifies the exact key and payload on use.
+    pub async fn omitted_ranges(&self, source: &Source) -> Result<Vec<Omitted>, Error> {
+        let rows: Vec<Row> = on!(self, pool => sqlx::query_as(concat!(columns!(), active!(),
+            "AND p.message_id IS NULL ORDER BY p.start_byte LIMIT $3"))
+            .bind(source.nzb.0).bind(source.generation)
+            .bind(i64::try_from(MAX_PATCHES + 1).expect("patch limit fits i64"))
+            .fetch_all(pool).await?);
+        if rows.len() > MAX_PATCHES {
+            return Err(Error::RepairBounds("omitted article count"));
+        }
+        rows.iter()
+            .map(|row| {
+                let patch = decode(row)?.source;
+                Ok(Omitted {
+                    nzb: source.nzb,
+                    generation: source.generation,
+                    set: patch.set,
+                    file: patch.file,
+                    range: patch.range,
+                    file_length: patch.file_length,
+                })
+            })
+            .collect()
+    }
+
     /// Exact omitted article only, never a global empty-message-ID lookup or an overlap.
     pub async fn omitted_patch(&self, key: &Omitted) -> Result<Option<Patch>, Error> {
         if key.generation < 0
@@ -624,29 +662,45 @@ impl Db {
         patches: &[Patch],
         metadata: Option<&[u8]>,
     ) -> Result<bool, Error> {
-        self.publish_replacements(guard, source, patches, metadata, Vec::new(), None)
+        let updates = metadata
+            .map(|data| (source.clone(), data.to_vec()))
+            .into_iter()
+            .collect();
+        self.publish_replacements(guard, source, patches, updates, Vec::new(), None)
             .await
     }
 
+    /// [`publish_repair`](Self::publish_repair) for many files. With `settlement`, only its
+    /// running claim may publish, and the same transaction saves the job's result: repaired
+    /// with patches, verified without. False leaves the claim running or already ended. Only
+    /// a claim that ended in that state may replay its batch; a deferred one needs a new pass.
     pub async fn publish_replacements(
         &self,
         guard: impl Send + 'static,
         source: &Source,
         patches: &[Patch],
-        metadata: Option<&[u8]>,
+        metadata: Vec<(Source, Vec<u8>)>,
         replacements: Vec<(infinidysk_core::PatchId, infinidysk_core::PatchId)>,
-        claim: Option<Claim>,
+        settlement: Option<Settlement>,
     ) -> Result<bool, Error> {
-        if (patches.is_empty() && (metadata.is_none() || claim.is_none()))
+        if (patches.is_empty() && (metadata.is_empty() || settlement.is_none()))
             || patches.len() > MAX_PATCHES
         {
             return Err(Error::RepairBounds("batch size"));
         }
+        if settlement.is_some_and(|s| {
+            s.verified < 0
+                || s.transferred < 0
+                || s.stored < 0
+                || s.missing_requests < 0
+                || s.completed_requests < s.missing_requests
+        }) {
+            return Err(Error::RepairBounds("job result"));
+        }
         let (db, source, patches) = (self.clone(), source.clone(), patches.to_vec());
-        let metadata = metadata.map(<[u8]>::to_vec);
         owned(tokio::spawn(async move {
             let result = db
-                .write_patches(&source, &patches, metadata.as_deref(), &replacements, claim)
+                .write_patches(&source, &patches, &metadata, &replacements, settlement)
                 .await;
             drop(guard);
             result
@@ -658,9 +712,9 @@ impl Db {
         &self,
         source: &Source,
         patches: &[Patch],
-        metadata: Option<&[u8]>,
+        metadata: &[(Source, Vec<u8>)],
         replacements: &[(infinidysk_core::PatchId, infinidysk_core::PatchId)],
-        claim: Option<Claim>,
+        settlement: Option<Settlement>,
     ) -> Result<bool, Error> {
         let encoded: Vec<_> = patches
             .iter()
@@ -673,6 +727,8 @@ impl Db {
             .collect::<Result<_, Error>>()?;
         let _commit = self.repair_commits.write().await;
         let postgres = matches!(self.pool, Pool::Postgres(_));
+        let claim = settlement.map(|settlement| settlement.claim);
+        let settled = if patches.is_empty() { 2_i16 } else { 3 };
         on!(self, pool => {
             // Never return a connection with a changed durability setting to the pool,
             // including when this future is cancelled before COMMIT.
@@ -686,41 +742,89 @@ impl Db {
                 sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                     .execute(&mut *tx).await?;
                 sqlx::query("SET LOCAL synchronous_commit = on").execute(&mut *tx).await?;
-                let (lock, id) = match source.owner {
-                    Owner::Item(id) => ("SELECT 1 FROM items WHERE id = $1 FOR UPDATE", id.0),
-                    Owner::Queue(id) => ("SELECT 1 FROM queue WHERE id = $1 FOR UPDATE", id.0),
-                };
-                sqlx::query(lock).bind(id).execute(&mut *tx).await?;
-                // Owner first, then blobs in ID order: deletion takes the same direction.
-                sqlx::query("SELECT id FROM blobs WHERE id = $1 OR id = $2 ORDER BY id FOR UPDATE")
-                    .bind(source.nzb.0).bind(source.metadata.map(|(id, _)| id.0))
-                    .execute(&mut *tx).await?;
             }
-            let current = capture!(&mut *tx, source.owner);
-            if current != Some(source.clone()) {
-                // An uncertain COMMIT of this batch advanced the metadata generation. A replay
-                // that finds exactly that publication succeeded; any other change refuses.
-                let mut replayed = false;
-                if let (Some(current), Some(data), Some((meta, then))) =
-                    (current, metadata, source.metadata)
-                    && current.metadata == then.checked_add(1).map(|next| (meta, next))
-                    && current == (Source { metadata: current.metadata, ..source.clone() })
-                {
-                    let stored: Option<Vec<u8>> =
-                        sqlx::query_scalar("SELECT data FROM blobs WHERE id = $1")
-                            .bind(meta.0).fetch_optional(&mut *tx).await?;
-                    replayed = stored.as_deref() == Some(data);
-                    for (patch, descriptor) in patches.iter().zip(&encoded) {
-                        if !replayed {
-                            break;
-                        }
-                        let row: Option<(Uuid, i64, Vec<u8>)> = sqlx::query_as(
-                            "SELECT nzb_blob, generation, descriptor FROM repair_patches WHERE id = $1",
-                        ).bind(patch.id.0).fetch_optional(&mut *tx).await?;
-                        replayed = row.is_some_and(|(nzb, generation, stored)| {
-                            nzb == source.nzb.0 && generation == source.generation && &stored == descriptor
-                        });
+            let mut running = false;
+            if let Some(claim) = claim {
+                if postgres {
+                    // The repair before its queue rows, as a park and a settlement lock them.
+                    // An ended claim is only read, so a replay never waits for this row.
+                    sqlx::query("SELECT id FROM repair_jobs WHERE id = $1 AND claim_generation = $2 AND state = 1 FOR UPDATE")
+                        .bind(claim.id).bind(claim.generation).execute(&mut *tx).await?;
+                }
+                let state: Option<i16> = sqlx::query_scalar(CLAIM_STATE)
+                    .bind(claim.id).bind(claim.generation).bind(source.nzb.0).bind(source.generation)
+                    .fetch_optional(&mut *tx).await?;
+                match state {
+                    Some(1) => running = true,
+                    // Maybe settled by this very batch.
+                    Some(state) if state == settled => {}
+                    _ => {
+                        tx.rollback().await?;
+                        return Ok(false);
                     }
+                }
+            }
+            if postgres {
+                // Lock the owners before their blobs, each in stable order.
+                if claim.is_some() {
+                    sqlx::query("SELECT id FROM queue WHERE nzb_blob = $1 ORDER BY id FOR UPDATE")
+                        .bind(source.nzb.0).execute(&mut *tx).await?;
+                } else if let Owner::Queue(id) = source.owner {
+                    sqlx::query("SELECT id FROM queue WHERE id = $1 FOR UPDATE")
+                        .bind(id.0).execute(&mut *tx).await?;
+                }
+                sqlx::query("SELECT id FROM items WHERE nzb_blob = $1 ORDER BY id FOR UPDATE")
+                    .bind(source.nzb.0).execute(&mut *tx).await?;
+            }
+            if running {
+                // Before the blob locks, so no file is locked after them.
+                sqlx::query(WAKE_ITEMS).bind(source.nzb.0).bind(now_ms()).execute(&mut *tx).await?;
+            }
+            if postgres {
+                sqlx::query("SELECT id FROM blobs WHERE id = $1 OR id IN (SELECT meta_blob FROM items WHERE nzb_blob = $1) ORDER BY id FOR UPDATE")
+                    .bind(source.nzb.0).execute(&mut *tx).await?;
+            }
+            // An uncertain COMMIT is a success only if every updated file and
+            // every patch already match. Never complete a mixed batch by replay.
+            if !metadata.iter().any(|(file, _)| file == source)
+                && capture!(&mut *tx, source.owner).as_ref() != Some(source)
+            {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let mut advanced = 0;
+            for (file, data) in metadata {
+                let Some((meta, generation)) = file.metadata else {
+                    return Err(Error::RepairBounds("metadata owner"));
+                };
+                if file.nzb != source.nzb || file.generation != source.generation {
+                    return Err(Error::RepairBounds("metadata source"));
+                }
+                let current = capture!(&mut *tx, file.owner);
+                if current.as_ref() == Some(file) {
+                    continue;
+                }
+                let next = generation.checked_add(1).map(|version| (meta, version));
+                if current != Some(Source { metadata: next, ..file.clone() }) {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+                let same: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM blobs WHERE id = $1 AND data = $2)")
+                    .bind(meta.0).bind(data).fetch_one(&mut *tx).await?;
+                if !same {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+                advanced += 1;
+            }
+            // A running claim published nothing yet, so matching metadata came from elsewhere.
+            if advanced != 0 || (claim.is_some() && !running) {
+                let mut replayed = !running && advanced == metadata.len();
+                for (patch, descriptor) in patches.iter().zip(&encoded) {
+                    if !replayed { break; }
+                    replayed = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM repair_patches WHERE id = $1 AND nzb_blob = $2 AND generation = $3 AND descriptor = $4)")
+                        .bind(patch.id.0).bind(source.nzb.0).bind(source.generation).bind(descriptor)
+                        .fetch_one(&mut *tx).await?;
                 }
                 tx.rollback().await?;
                 return Ok(replayed);
@@ -762,8 +866,8 @@ impl Db {
                     .bind(&s.message_id).bind(descriptor).execute(&mut *tx).await?;
                 inserted = true;
             }
-            if let Some(data) = metadata {
-                let changed = match (source.metadata, source.owner) {
+            for (file, data) in metadata {
+                let changed = match (file.metadata, file.owner) {
                     (Some((meta, generation)), Owner::Item(item)) => sqlx::query(REPAIRED_METADATA)
                         .bind(meta.0).bind(data).bind(generation).bind(item.0)
                         .bind(source.nzb.0).bind(source.generation)
@@ -774,18 +878,33 @@ impl Db {
                     tx.rollback().await?;
                     return Ok(false);
                 }
+                if let (Some(claim), Some((meta, generation)), Owner::Item(item)) = (claim, file.metadata, file.owner) {
+                    let matched = sqlx::query("UPDATE repair_coverage SET generation = generation + 1 WHERE job_id = $1 AND item_id = $2 AND meta_blob = $3 AND generation = $4 AND EXISTS (SELECT 1 FROM repair_jobs WHERE id = $1 AND claim_generation = $5 AND state = 1)")
+                        .bind(claim.id).bind(item.0).bind(meta.0).bind(generation).bind(claim.generation).execute(&mut *tx).await?.rows_affected();
+                    if matched == 0 {
+                        tx.rollback().await?;
+                        return Ok(false);
+                    }
+                }
             }
             // An idempotent retry adds no bytes, so later defect evidence still stands.
-            if let (Some(claim), Some((meta, generation)), Owner::Item(item)) = (claim, source.metadata, source.owner) {
-                let matched = sqlx::query("UPDATE repair_coverage SET generation = generation + 1 WHERE job_id = $1 AND item_id = $2 AND meta_blob = $3 AND generation = $4 AND EXISTS (SELECT 1 FROM repair_jobs WHERE id = $1 AND claim_generation = $5 AND state = 1)")
-                    .bind(claim.id).bind(item.0).bind(meta.0).bind(generation).bind(claim.generation).execute(&mut *tx).await?.rows_affected();
-                if matched == 0 {
+            if inserted {
+                sqlx::query(FORGET_DEFECTS).bind(source.nzb.0).execute(&mut *tx).await?;
+            }
+            let mut woken = 0;
+            if let Some(result) = settlement {
+                let now = now_ms();
+                let ended = sqlx::query(SETTLE_CLAIM)
+                    .bind(result.claim.id).bind(result.claim.generation).bind(settled).bind(result.reason)
+                    .bind(result.verified).bind(result.transferred).bind(result.stored)
+                    .bind(result.completed_requests).bind(result.missing_requests).bind(now)
+                    .execute(&mut *tx).await?.rows_affected();
+                if ended != 1 {
                     tx.rollback().await?;
                     return Ok(false);
                 }
-            }
-            if inserted {
-                sqlx::query(FORGET_DEFECTS).bind(source.nzb.0).execute(&mut *tx).await?;
+                // The queue rows are already locked.
+                woken = close_claim!(self, false, tx, source.nzb.0, result.claim.id, true, now);
             }
             // Enabled before visibility so a concurrent read cannot skip a committed row.
             self.repair_present.store(true, Ordering::Release);
@@ -793,6 +912,13 @@ impl Db {
             let committed = tx.commit().await;
             self.blob_epoch.fetch_add(1, Ordering::Release);
             self.repair_epoch.fetch_add(1, Ordering::Release);
+            // Also after an uncertain COMMIT: no later save announces this result.
+            if settlement.is_some() {
+                self.notify(crate::Change::Health);
+            }
+            if woken > 0 {
+                self.notify(crate::Change::Queue);
+            }
             committed?;
         });
         Ok(true)

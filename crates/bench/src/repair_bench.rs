@@ -3,7 +3,7 @@
 
 use std::error::Error;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,15 +20,24 @@ use tokio::runtime::{Handle, Runtime};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use super::{KIB, REPETITIONS, SEED, Trace, client, generate, plain, read, seek_read, usage};
+use super::{
+    KIB, REPETITIONS, SEED, Scratch, Trace, client, generate, plain, read, seek_read, usage,
+    wait_for_idle,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const ARTICLE: usize = 512 * KIB;
-const LOST: usize = 16;
-const MODES: [&str; 8] = [
+/// Source articles, one PAR2 slice each, that the repair scenarios must rebuild. They are
+/// spread out, so each one is a separate patch.
+const LOST: [usize; 8] = [3, 11, 19, 27, 35, 43, 51, 59];
+/// Eight recovery blocks with exponents 1 to 8. A block with exponent 0 is plain XOR, so it
+/// would skip the field multiplication.
+const VOLUME: &str = "repair.vol1+8.par2";
+const MODES: [&str; 9] = [
     "par2-idle",
     "par2-active",
+    "par2-single-active",
     "par2-cancelled",
     "par2-failing",
     "par2-verify",
@@ -41,14 +50,17 @@ const LIMITS: repair::Limits = repair::Limits {
     decoded_bytes: 1_000_000_000,
     memory_bytes: 160_000_000,
     comparisons: 10_000_000,
-    retained_bytes: 1_000_000,
+    retained_bytes: 10_000_000,
 };
 
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+/// The source articles `mode` leaves out of the posting.
+fn lost(mode: &str) -> &'static [usize] {
+    if mode == "par2-single-active" {
+        &LOST[..1]
+    } else if mode == "par2-verify" || mode.starts_with("par2-availability") {
+        &[]
+    } else {
+        &LOST
     }
 }
 
@@ -101,7 +113,8 @@ impl Fixture {
                 "create",
                 "-q",
                 "-s524288",
-                "-c1",
+                "-f1",
+                "-c8",
                 "-n1",
                 "repair.par2",
                 "source.bin",
@@ -115,8 +128,8 @@ impl Fixture {
             .into());
         }
         let index = std::fs::read(root.join("repair.par2"))?;
-        let parity = std::fs::read(root.join("repair.vol0+1.par2"))?;
-        for name in ["source.bin", "repair.par2", "repair.vol0+1.par2"] {
+        let parity = std::fs::read(root.join(VOLUME))?;
+        for name in ["source.bin", "repair.par2", VOLUME] {
             std::fs::remove_file(root.join(name))?;
         }
         Ok(Self {
@@ -132,9 +145,9 @@ impl Fixture {
         for (name, bytes) in [
             ("source.bin", self.bytes.as_slice()),
             ("repair.par2", self.index.as_slice()),
-            ("repair.vol0+1.par2", self.parity.as_slice()),
+            (VOLUME, self.parity.as_slice()),
         ] {
-            if mode == "par2-failing" && name.ends_with("+1.par2") {
+            if mode == "par2-failing" && name == VOLUME {
                 continue;
             }
             write!(xml, "<file subject=\"{name}\"><segments>")?;
@@ -146,11 +159,7 @@ impl Fixture {
                     i + 1,
                     article.message_id
                 )?;
-                if mode == "par2-verify"
-                    || mode.starts_with("par2-availability")
-                    || name != "source.bin"
-                    || i != LOST
-                {
+                if name != "source.bin" || !lost(mode).contains(&i) {
                     posted.push(article);
                 }
             }
@@ -185,16 +194,16 @@ pub(super) fn run(
     json_path: Option<&str>,
     server_rt: &Runtime,
     client_rt: &Runtime,
+    primary: &infinidysk_nntp::PrimaryHooks,
 ) -> Result<()> {
     let mut selected = scenarios(filter).peekable();
     if selected.peek().is_none() {
         return Err(format!("no PAR2 scenario matches {filter}").into());
     }
-    let path = std::env::temp_dir().join(format!("infinidysk-par2-bench-{}", ItemId::new()));
-    std::fs::create_dir(&path)?;
-    let root = Scratch(path);
+    let root = Scratch::create(&std::env::temp_dir(), "par2")?;
     let fixture = Fixture::generate(&root.0)?;
     let mut report = Map::new();
+    let mut restoration = Ok(());
     for scenario in selected {
         let mode = scenario.name;
         let (playback, layout) = generate(&scenario);
@@ -209,9 +218,9 @@ pub(super) fn run(
                     .chain(articles.iter().cloned()),
                 scenario.impairment,
             ))?;
-            let metrics = client_rt.block_on(async {
-                let client = client(&scenario, server.addr().port())?;
-                let permits = client.free_permits();
+            let mut metrics = client_rt.block_on(async {
+                let client = client(&scenario, server.addr().port(), primary, client_rt)?;
+                let permits = client.free_permits().ok_or("no provider for permit check")?;
                 let stop = CancellationToken::new();
                 if mode.starts_with("par2-availability") {
                     let db = Db::connect("sqlite::memory:").await?;
@@ -278,13 +287,11 @@ pub(super) fn run(
                     let playback_bodies = if playing { scenario.articles } else { 0 };
                     assert!(server.body_commands() <= usize::from(!idle) * 6 + playback_bodies);
                     assert!(server.stat_commands() <= if idle { 0 } else { 122 });
-                    time::timeout(Duration::from_secs(5), async {
-                        while client.free_permits() != permits { time::sleep(Duration::from_millis(1)).await; }
-                    }).await?;
+                    restoration = wait_for_idle(&client, permits, mode).await;
                     return Ok(json!({ "availabilityMs": elapsed.as_secs_f64() * 1000.0,
                         "providerBytes": bytes, "bodyCommands": server.body_commands(), "statCommands": server.stat_commands(),
                         "playback": playback_metrics, "preemptions": preemptions,
-                        "cpuMs": usage::cpu_ms_since(cpu), "maxRssBytes": usage::max_rss_bytes(), "permitsRestored": true }));
+                        "cpuMs": usage::cpu_ms_since(cpu), "maxRssBytes": usage::max_rss_bytes() }));
                 }
                 let cpu = usage::cpu();
                 if mode == "par2-verify" {
@@ -294,14 +301,15 @@ pub(super) fn run(
                     assert_eq!(result.patches.len(), 0);
                     let seconds = started.elapsed().as_secs_f64();
                     let provider_bytes = client.stats()[0].workloads[Workload::Health as usize].bytes;
+                    let cpu_ms = usage::cpu_ms_since(cpu);
+                    restoration = wait_for_idle(&client, permits, mode).await;
                     return Ok(json!({
                         "verificationMs": seconds * 1000.0,
                         "verifiedMbPerS": result.verified_bytes as f64 / seconds / 1e6,
                         "providerBytes": provider_bytes,
                         "sourcePassEquivalent": provider_bytes as f64 / fixture.bytes.len() as f64,
                         "verifiedBytes": result.verified_bytes,
-                        "cpuMs": usage::cpu_ms_since(cpu), "maxRssBytes": usage::max_rss_bytes(),
-                        "permitsRestored": client.free_permits() == permits,
+                        "cpuMs": cpu_ms, "maxRssBytes": usage::max_rss_bytes(),
                     }));
                 }
                 let store = root.0.join("repairs");
@@ -344,9 +352,14 @@ pub(super) fn run(
                 let (verified, stored, repair_ms) = if let Some(task) = repair {
                     let (result, elapsed, store) = task.join().await?;
                     match (mode, result) {
-                        ("par2-active", Ok(result)) => {
-                            assert_eq!(result.patches.len(), 1);
-                            assert!(result.patches[0].1 == fixture.bytes[LOST * ARTICLE..(LOST + 1) * ARTICLE], "recovered bytes differ from the fixture");
+                        ("par2-active" | "par2-single-active", Ok(result)) => {
+                            let lost = lost(mode);
+                            assert_eq!(result.patches.len(), lost.len());
+                            for ((patch, bytes), &article) in result.patches.iter().zip(lost) {
+                                let start = article * ARTICLE;
+                                assert_eq!(patch.source.range.start, start as u64);
+                                assert!(bytes[..] == fixture.bytes[start..start + ARTICLE], "recovered bytes differ from the fixture");
+                            }
                             let bytes = persist(&store, &result.patches)?;
                             (result.verified_bytes, bytes, elapsed.as_secs_f64() * 1000.0)
                         }
@@ -356,9 +369,7 @@ pub(super) fn run(
                     }
                 } else { (0, 0, 0.0) };
                 let recovering = Instant::now();
-                time::timeout(Duration::from_secs(5), async {
-                    while client.free_permits() != permits { time::sleep(Duration::from_millis(1)).await; }
-                }).await?;
+                restoration = wait_for_idle(&client, permits, mode).await;
                 let stats = &client.stats()[0].workloads;
                 let repair_bytes = stats[Workload::Health as usize].bytes;
                 assert_eq!(stats[Workload::Queue as usize].bytes, 0);
@@ -373,13 +384,21 @@ pub(super) fn run(
                     "repairProviderBytes": repair_bytes, "sourcePassEquivalent": repair_bytes as f64 / fixture.bytes.len() as f64,
                     "verifiedBytes": verified, "retainedPatchBytes": stored,
                     "cpuMs": usage::cpu_ms_since(cpu), "maxRssBytes": usage::max_rss_bytes(),
-                    "permitsRestored": true, "permitDrainMs": recovering.elapsed().as_secs_f64() * 1000.0,
+                    "permitDrainMs": recovering.elapsed().as_secs_f64() * 1000.0,
                 }))
             })?;
+            // Keep the failed sample in both reports before returning the timeout.
+            metrics["permitsRestored"] = json!(restoration.is_ok());
             println!("{mode} {metrics}");
             runs.push(metrics);
+            if restoration.is_err() {
+                break;
+            }
         }
         report.insert(mode.to_owned(), Value::Array(runs));
+        if restoration.is_err() {
+            break;
+        }
     }
     if let Some(path) = json_path {
         std::fs::write(
@@ -387,7 +406,7 @@ pub(super) fn run(
             serde_json::to_vec_pretty(&json!({"seed": SEED, "scenarios": report}))?,
         )?;
     }
-    Ok(())
+    restoration
 }
 
 async fn execute(

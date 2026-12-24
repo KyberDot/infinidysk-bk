@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::{
     DELETE_UNUSED_BLOB, Db, Error, Ordering, Pool, RELEASE_NZB, now_ms, on, release_nzb,
-    repair::{Owner, capture},
+    repair::{Owner, Source, capture},
 };
 
 /// Pending (queued, running and deferred) jobs, checks and repairs together. A check
@@ -57,6 +57,20 @@ pub struct Claim {
     pub(crate) generation: i64,
 }
 
+/// A repair's successful result, saved by the transaction that publishes its work. The
+/// settled job then proves that publication, even when the COMMIT reply is lost.
+#[derive(Clone, Copy, Debug)]
+pub struct Settlement {
+    pub claim: Claim,
+    pub reason: &'static str,
+    pub verified: i64,
+    pub transferred: i64,
+    /// Includes the articles in this publication.
+    pub stored: i64,
+    pub completed_requests: i64,
+    pub missing_requests: i64,
+}
+
 impl Job {
     /// Queued, running or deferred: the job has not reached a result yet.
     pub const fn pending(&self) -> bool {
@@ -82,13 +96,13 @@ macro_rules! stale_coverage {
 /// Ends the wait of every import parked on repair `$job` of NZB `$nzb` in `$tx`, which
 /// just settled or cancelled the job. Imports wait only on repairs, so an availability
 /// check wakes none. Evaluates to the number of imports woken.
-/// PostgreSQL callers run READ COMMITTED and have already updated the repair row, which
+/// PostgreSQL callers run READ COMMITTED and have already locked the repair row, which
 /// waited for any park still holding its share lock, so the update reads what the park
-/// wrote. The queue rows are locked in ID order first, as bulk queue writes lock them,
-/// so a wake that touches several imports cannot deadlock with them.
+/// wrote. With `$lock`, the queue rows are locked in ID order first, as bulk queue writes
+/// lock them, so a wake that touches several imports cannot deadlock with them.
 macro_rules! wake_imports {
-    ($postgres:expr, $tx:ident, $nzb:expr, $job:expr) => {{
-        if $postgres {
+    ($lock:expr, $tx:ident, $nzb:expr, $job:expr) => {{
+        if $lock {
             sqlx::query("SELECT id FROM queue WHERE nzb_blob = $1 ORDER BY id FOR UPDATE")
                 .bind($nzb)
                 .execute(&mut *$tx)
@@ -105,6 +119,44 @@ macro_rules! wake_imports {
         .rows_affected()
     }};
 }
+
+pub(crate) use wake_imports;
+
+/// Ends claim `$job` after `$tx` saved its result. A success whose files changed since the
+/// claim is deferred with its attempt refunded, and imports keep waiting. Any other result
+/// is final. Evaluates to the number of imports woken; `$lock` is for `wake_imports!`.
+macro_rules! close_claim {
+    ($db:expr, $lock:expr, $tx:ident, $nzb:expr, $job:expr, $success:expr, $now:expr) => {{
+        let stale = $success
+            && sqlx::query($crate::repair_jobs::DEFER_STALE)
+                .bind($job)
+                .bind($now)
+                .execute(&mut *$tx)
+                .await?
+                .rows_affected()
+                != 0;
+        if stale {
+            0
+        } else {
+            let woken = $crate::repair_jobs::wake_imports!($lock, $tx, $nzb, $job);
+            $crate::release_nzb!($db, $tx, $nzb);
+            woken
+        }
+    }};
+}
+pub(crate) use close_claim;
+
+pub(crate) const DEFER_STALE: &str = concat!(
+    "UPDATE repair_jobs SET state = 4, next_at = $2, \
+     reason = 'File metadata changed during verification', attempts = attempts - 1 \
+     WHERE id = $1 AND ",
+    stale_coverage!()
+);
+
+/// Makes every file of NZB `$1` due for a check at `$2`.
+pub(crate) const WAKE_ITEMS: &str = "UPDATE items SET next_health_check = $2, \
+     repair_request = repair_request + CASE WHEN health_state IN (0, 1, 2, 3, 6) \
+     THEN 1 ELSE 0 END WHERE nzb_blob = $1 AND kind <> 1";
 
 /// Runs first in a PostgreSQL transaction that wakes imports; see `wake_imports!`.
 const READ_COMMITTED: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
@@ -312,20 +364,20 @@ impl Db {
         )
     }
 
-    /// Persist live progress without overwriting a cancellation or completed result.
+    /// Persist live byte counters without overwriting a cancellation or completed result.
+    /// `reason` stays: it explains the last deferral until the attempt settles.
     pub async fn update_par2_progress(
         &self,
         claim: Claim,
-        phase: &str,
         transferred: i64,
         stored: i64,
         now: i64,
     ) -> Result<(), Error> {
-        if transferred < 0 || stored < 0 || phase.len() > 128 {
+        if transferred < 0 || stored < 0 {
             return Err(Error::RepairBounds("job progress"));
         }
-        on!(self, pool => sqlx::query("UPDATE repair_jobs SET reason = $2, transferred_bytes = $3, stored_bytes = $4, updated_at = $5 WHERE id = $1 AND claim_generation = $6 AND state = 1")
-            .bind(claim.id).bind(phase).bind(transferred).bind(stored).bind(now).bind(claim.generation).execute(pool).await?.rows_affected());
+        on!(self, pool => sqlx::query("UPDATE repair_jobs SET transferred_bytes = $2, stored_bytes = $3, updated_at = $4 WHERE id = $1 AND claim_generation = $5 AND state = 1")
+            .bind(claim.id).bind(transferred).bind(stored).bind(now).bind(claim.generation).execute(pool).await?.rows_affected());
         Ok(())
     }
 
@@ -483,12 +535,11 @@ impl Db {
         })
     }
 
-    /// Recheck availability through committed repairs. Imports waiting for the repair
-    /// wake when its result is saved, not here.
+    /// Recheck availability after a repair that had nothing to publish; a claimed
+    /// publication does this itself. Imports waiting for the repair wake when its result
+    /// is saved, not here.
     pub async fn wake_par2(&self, nzb: BlobId, now: i64) -> Result<(), Error> {
-        on!(self, pool => sqlx::query("UPDATE items SET next_health_check = $2, \
-                     repair_request = repair_request + CASE WHEN health_state IN (0, 1, 2, 3, 6) \
-                     THEN 1 ELSE 0 END WHERE nzb_blob = $1 AND kind <> 1")
+        on!(self, pool => sqlx::query(WAKE_ITEMS)
             .bind(nzb.0).bind(now).execute(pool).await?.rows_affected());
         Ok(())
     }
@@ -582,9 +633,24 @@ impl Db {
         self.claim_lane(now, None, false).await
     }
 
-    /// Call only at application startup, before launching the single worker.
+    /// Settles claims the last process left open. Call only at application startup, before
+    /// anything can claim or read jobs. Only an open claim has `started_at`, so running it
+    /// again changes nothing.
+    ///
+    /// An interrupted job is due now, without the attempt it spent. A cancelled one stays
+    /// cancelled. Both keep their counters. Earlier versions deferred interrupted jobs (4)
+    /// with the claim still open. Work counts up to the last saved update, except that a
+    /// cancel may have set that time long after the work stopped, so it adds none.
     pub async fn resume_par2(&self, now: i64) -> Result<(), Error> {
-        on!(self, pool => sqlx::query("UPDATE repair_jobs SET state = 4, next_at = $1, reason = 'interrupted; retrying' WHERE state = 1")
+        on!(self, pool => sqlx::query(
+            "UPDATE repair_jobs SET state = CASE WHEN state = 6 THEN 6 ELSE 4 END, \
+             claim_generation = claim_generation + 1, \
+             attempts = CASE WHEN state <> 6 AND attempts > 0 THEN attempts - 1 ELSE attempts END, \
+             next_at = CASE WHEN state = 6 THEN next_at ELSE $1 END, \
+             reason = CASE WHEN state = 6 THEN reason ELSE 'Interrupted when infinidysk stopped.' END, \
+             duration_ms = duration_ms + CASE WHEN state = 6 OR started_at IS NULL OR started_at > updated_at THEN 0 ELSE updated_at - started_at END, \
+             started_at = NULL \
+             WHERE state = 1 OR (state IN (4, 6) AND started_at IS NOT NULL)")
             .bind(now).execute(pool).await?.rows_affected());
         Ok(())
     }
@@ -649,13 +715,7 @@ impl Db {
                 .bind(claim.generation).bind(outcome).bind(refund).fetch_optional(&mut *tx).await?;
             let mut woken = 0;
             if let Some((state, Some(source))) = result && state != 4 {
-                let stale = matches!(state, 2 | 3) && sqlx::query(concat!("UPDATE repair_jobs SET state = 4, next_at = $2, reason = 'File metadata changed during verification', attempts = attempts - 1 WHERE id = $1 AND ", stale_coverage!()))
-                    .bind(claim.id).bind(now).execute(&mut *tx).await?.rows_affected() != 0;
-                if !stale {
-                    // The result is final: imports waiting for this repair continue now.
-                    woken = wake_imports!(postgres, tx, source, claim.id);
-                    release_nzb!(self, tx, source);
-                }
+                woken = close_claim!(self, postgres, tx, source, claim.id, matches!(state, 2 | 3), now);
             }
             tx.commit().await?;
             woken
@@ -703,12 +763,30 @@ impl Db {
     }
 
     /// Every file of `nzb` with stored metadata: one NZB-wide repair must cover them all.
-    pub async fn par2_files(&self, nzb: BlobId) -> Result<Vec<(ItemId, BlobId)>, Error> {
-        let rows: Vec<(Uuid, Uuid)> = on!(self, pool => sqlx::query_as("SELECT id, meta_blob FROM items WHERE nzb_blob = $1 AND kind <> 1 AND meta_blob IS NOT NULL ORDER BY id")
-            .bind(nzb.0).fetch_all(pool).await?);
+    pub async fn par2_files(
+        &self,
+        source: &Source,
+        claim: Claim,
+    ) -> Result<Vec<(ItemId, BlobId, Option<Source>)>, Error> {
+        // Verify late arrivals too, but never write a layout outside the claim.
+        // Settlement will retry when the set of files has changed.
+        let rows: Vec<(Uuid, Uuid, Option<i64>)> = on!(self, pool => sqlx::query_as(
+            "SELECT i.id, i.meta_blob, c.generation FROM items i LEFT JOIN repair_coverage c \
+             ON c.job_id = $2 AND c.item_id = i.id AND c.meta_blob = i.meta_blob \
+             WHERE i.nzb_blob = $1 AND i.kind <> 1 AND i.meta_blob IS NOT NULL ORDER BY i.id")
+            .bind(source.nzb.0).bind(claim.id).fetch_all(pool).await?);
         Ok(rows
             .into_iter()
-            .map(|(item, meta)| (ItemId(item), BlobId(meta)))
+            .map(|(id, meta, generation)| {
+                let item = ItemId(id);
+                let meta = BlobId(meta);
+                let captured = generation.map(|version| Source {
+                    owner: Owner::Item(item),
+                    metadata: Some((meta, version)),
+                    ..source.clone()
+                });
+                (item, meta, captured)
+            })
             .collect())
     }
 

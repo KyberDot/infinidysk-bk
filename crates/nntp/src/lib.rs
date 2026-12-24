@@ -8,14 +8,18 @@ mod client;
 mod connection;
 mod downloads;
 pub mod framing;
+mod io_runtime;
 mod missing;
 pub mod patch;
 mod pool;
 mod resolve;
+mod sim;
 mod socks;
 mod stall;
 mod stats;
+mod task;
 mod tls;
+mod transport;
 mod usage;
 
 use std::fmt;
@@ -40,11 +44,15 @@ pub use connection::{
     Timing, TlsMode,
 };
 pub use downloads::{Blocker, Demand, Downloads, FollowGuard};
+pub use io_runtime::{IoRuntime, IoRuntimeConfig, IoRuntimeStats, PrimaryHooks};
 pub use pool::{Completion, DialFailure, DialProblem, Goodbye, Pool, PoolConfig};
 pub use socks::Proxy;
 pub use stats::{
     LATENCY_BUCKETS, PauseKind, Paused, ProviderStats, Rescue, Workload, WorkloadStats,
 };
+pub use task::{TASK_SPAN_TARGET, spawn_named, spawn_named_in, spawn_named_on};
+#[cfg(fuzzing)]
+pub use transport::fuzz_transport;
 pub use usage::{RunBudget, Usage};
 
 /// Provider login. `Debug` never prints the password.
@@ -85,6 +93,11 @@ pub enum Error {
     /// Every provider that could still have the article has used up its download quota.
     #[error("all providers have used up their download quota")]
     QuotaExhausted,
+    /// The answer some provider gave, a miss or a bad copy, while another that may have
+    /// the article was skipped for its quota. Inconclusive, so neither
+    /// [`is_bad_copy`](Self::is_bad_copy) nor a miss. Only [`Client::repair_body`] reports it.
+    #[error("{0}, but a provider over its download quota was not asked")]
+    PartialQuota(Box<Self>),
     /// The request's [`RunBudget`] cannot cover another transfer. The caller's limit,
     /// never a verdict on the article or a provider fault.
     #[error("the run's provider download budget is spent")]

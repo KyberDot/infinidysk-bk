@@ -59,6 +59,10 @@ pub(crate) const TABLES: &[(&str, Key)] = &[
     ("repair_bucket_sets", Key::One("id")),
     ("repair_bucket_recovery", Key::Two("set_ref", "exponent")),
     ("repair_bucket_inventory", Key::One("id")),
+    (
+        "repair_bucket_history",
+        Key::Two("destination", "object_key"),
+    ),
     ("items", Key::One("id")),
     ("cache_pins", Key::Two("item_id", "source")),
     ("queue", Key::One("id")),
@@ -78,6 +82,7 @@ pub(crate) const TABLES: &[(&str, Key)] = &[
     ("replacement_imports", Key::One("id")),
     ("replacement_reports", Key::Two("item_id", "successor")),
     ("arr_owners", Key::Two("instance_id", "item_id")),
+    ("arr_link_holds", Key::Two("instance_id", "path")),
     ("arr_events", Key::One("id")),
     ("config", Key::One("key")),
     ("accounts", Key::Two("kind", "username")),

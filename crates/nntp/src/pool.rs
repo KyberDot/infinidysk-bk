@@ -4,7 +4,7 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use infinidysk_core::trace::{Outcome, Probe, Reason, SlotTracker, Step};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -15,6 +15,8 @@ use crate::breaker::{Attempt, Breaker, Outcome as BreakerOutcome};
 use crate::client::{BodySink, HedgeHint};
 use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_id};
 use crate::downloads::{self, Demand, Downloads, Lane, Permit};
+use crate::io_runtime::{IoRuntime, ShardContext, ShardLease};
+use crate::sim::Instant;
 use crate::stall::{PROMPT_REPLY, SLOW_STALL, StallAttempt, StallGuard, StallOutcome};
 use crate::stats::{PauseKind, Paused, Stats, Workload, outcome};
 use crate::{Connection, Endpoint, Error, Progress, RunBudget, Usage};
@@ -114,6 +116,8 @@ pub struct Pool {
     stream_wait: Duration,
     /// `weight-large` experiment: articles of [`LARGE_ARTICLE`] or more weigh a full depth.
     weight_large: bool,
+    /// Dedicated single-thread / adaptively core-sharded NNTP I/O runtime when enabled.
+    io_runtime: Option<Arc<IoRuntime>>,
 }
 
 const fn effective_admission(limit: usize, pipeline_depth: usize) -> (usize, usize) {
@@ -805,6 +809,16 @@ pub(crate) enum Command {
     Stat,
 }
 
+/// Which results a request can add to the shared caches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CachePolicy {
+    Normal,
+    /// Cache successful bodies, but leave misses retryable.
+    SkipMiss,
+    /// Remember misses, but keep scan bodies out of the playback cache.
+    SkipBody,
+}
+
 /// Who a request is for, so its completion lands in the right counters and trace.
 #[derive(Clone)]
 pub(crate) struct Tag {
@@ -819,15 +833,22 @@ pub(crate) struct Tag {
     pub(crate) progress: Option<Progress>,
     /// Where the article must be posted; see [`Connection::read_body_with`].
     pub(crate) expect: Option<Expect>,
+    /// An article without `=ybegin size=` counts as a corrupt copy.
+    pub(crate) needs_size: bool,
     /// Gets bodies whose caller left before they arrived.
     pub(crate) sink: Option<Arc<OnceLock<BodySink>>>,
     /// A hedge waits for a fresh connection and avoids the stalled socket.
     pub(crate) hedge: Option<HedgeHint>,
-    /// A provider's miss is remembered, so later requests skip that provider.
-    pub(crate) remember: bool,
+    pub(crate) cache: CachePolicy,
+    /// A provider skipped for its quota leaves a miss inconclusive, unless a backbone
+    /// sibling answered for it.
+    pub(crate) strict_quota: bool,
     /// Blocking vs read-ahead priority for playback stream requests; `None` treats a
     /// stream request as blocking.
     pub(crate) demand: Option<Demand>,
+    /// Open-ended read-ahead still in its initial ramp; caps per-connection pipeline
+    /// depth on this pool's admission budget until promoted to blocking.
+    pub(crate) ramping: bool,
     /// Charged for every transfer of this request, retries included.
     pub(crate) run: Option<Arc<RunBudget>>,
 }
@@ -842,10 +863,13 @@ impl Tag {
         probe: None,
         progress: None,
         expect: None,
+        needs_size: false,
         sink: None,
         hedge: None,
-        remember: true,
+        cache: CachePolicy::Normal,
+        strict_quota: false,
         demand: None,
+        ramping: false,
         run: None,
     };
 
@@ -1434,6 +1458,7 @@ impl Pool {
             stats: Arc::default(),
             stream_wait: STREAM_WAIT,
             weight_large: false,
+            io_runtime: None,
         })
     }
 
@@ -1463,6 +1488,7 @@ impl Pool {
             stats: Arc::default(),
             stream_wait: STREAM_WAIT,
             weight_large: false,
+            io_runtime: None,
         })
     }
 
@@ -1525,6 +1551,19 @@ impl Pool {
     pub const fn with_weight_large(mut self, on: bool) -> Self {
         self.weight_large = on;
         self
+    }
+
+    /// Runs this pool's NNTP connection dials and socket workers on `runtime`.
+    #[must_use]
+    pub fn with_io_runtime(mut self, runtime: Arc<IoRuntime>) -> Self {
+        self.io_runtime = Some(runtime);
+        self
+    }
+
+    pub(crate) fn set_io_runtime(&mut self, runtime: Arc<IoRuntime>) {
+        if self.io_runtime.is_none() {
+            self.io_runtime = Some(runtime);
+        }
     }
 
     /// Fetches and decodes one body (message-id without angle brackets).
@@ -1940,16 +1979,46 @@ impl Pool {
         })
     }
 
+    /// Admission weight for read-ahead requests. While a reader is still in its initial
+    /// open-ended ramp, hold wire depth to 1 per connection on pools with >8 connections
+    /// (and depth 2 on smaller pools) so aborted short seeks drain at most one body per
+    /// socket instead of a full pipeline.
+    fn readahead_weight(&self, size: Option<u32>, ramping: bool) -> usize {
+        const RAMP_DEPTH_ONE_MIN_CONNS: usize = 9;
+        let base = self.weight(size);
+        if !ramping {
+            return base;
+        }
+        let target_depth = if self.config.max_connections >= RAMP_DEPTH_ONE_MIN_CONNS {
+            1
+        } else {
+            2.min(self.config.pipeline_depth).max(1)
+        };
+        let depth_weight = self.config.pipeline_depth.div_ceil(target_depth);
+        base.max(depth_weight)
+    }
+
     /// Whether a playback request of `size` bytes on `lane` would get a permit and an
     /// idle or new connection other than `avoid`. A snapshot, not a reservation.
-    pub(crate) fn stream_ready(&self, lane: Lane, size: Option<u32>, avoid: Option<u32>) -> bool {
+    pub(crate) fn stream_ready(
+        &self,
+        lane: Lane,
+        size: Option<u32>,
+        avoid: Option<u32>,
+        ramping: bool,
+    ) -> bool {
         self.sync_admission();
-        let weight = self.weight(size);
-        if !self.admission.can_acquire(lane, weight) {
+        let base_weight = self.weight(size);
+        let admission_weight = if lane == Lane::ReadAhead {
+            self.readahead_weight(size, ramping)
+        } else {
+            base_weight
+        };
+        if !self.admission.can_acquire(lane, admission_weight) {
             return false;
         }
         if !Arc::ptr_eq(&self.admission, &self.downloads)
-            && !self.downloads.can_acquire(lane, weight)
+            && !self.downloads.can_acquire(lane, base_weight)
         {
             return false;
         }
@@ -2268,7 +2337,9 @@ impl Pool {
                 charge = Some(reserved);
             }
             budget.start_attempt();
-            let weight = self.weight(tag.probe.as_ref().map(|probe| probe.size));
+            let size = tag.probe.as_ref().map(|probe| probe.size);
+            let weight = self.weight(size);
+            let readahead_weight = self.readahead_weight(size, tag.ramping);
             // A transport retry holding an active recovery probe runs in the blocking
             // lane so it finishes promptly instead of holding the probe in read-ahead.
             let probing_retry = attempt.as_ref().is_some_and(Attempt::is_probe)
@@ -2342,7 +2413,10 @@ impl Pool {
                         }
                     } => Acquire::Deferred,
                     permits = async {
-                        let pool_permit = self.admission.acquire(permit_request, weight).await?;
+                        let pool_permit = self
+                            .admission
+                            .acquire_weighted(permit_request, weight, readahead_weight)
+                            .await?;
                         let shared_permit = if Arc::ptr_eq(&self.admission, &self.downloads) {
                             None
                         } else {
@@ -2617,7 +2691,7 @@ impl Pool {
             let wake = [
                 (now < fresh.fallback_at).then_some(fresh.fallback_at),
                 peer_wake,
-                held.map(tokio::time::Instant::from),
+                held.map(crate::sim::deadline),
                 deadline,
             ]
             .into_iter()
@@ -3022,7 +3096,7 @@ impl Pool {
             let fallback_wake = fresh.map(|f| f.fallback_at).filter(|&at| now < at);
             let bg_peer_wake = (defer_bg && bg_peer_ready.is_some()).then(|| now + BG_PEER_RECHECK);
             let wake = [
-                held.map(tokio::time::Instant::from),
+                held.map(crate::sim::deadline),
                 deadline,
                 peer_wake,
                 fallback_wake,
@@ -3095,6 +3169,7 @@ impl Pool {
         let (endpoint, config) = (self.endpoint.clone(), self.config);
         let usage = endpoint.usage().cloned();
         let stats = Arc::clone(&self.stats);
+        let io_runtime = self.io_runtime.clone();
         async move {
             let mut slot = slot;
             // A diagnostic's connect also stops when its lease ends.
@@ -3117,13 +3192,62 @@ impl Pool {
             let limit = tokio::time::Instant::now() + endpoint.timeout();
             let until = until.map_or(limit, |until| until.min(limit));
             // A diagnostic's connect counts for its meter, failed or not.
-            let setup = slot
-                .meter
-                .as_ref()
-                .map(|(meter, uncapped)| (meter, *uncapped));
-            let conn = match Connection::connect_staged_until(&endpoint, until, &cancel, setup)
-                .await
-            {
+            let (shard_ctx, dialed) = if let Some(io) = io_runtime {
+                let (shard, lease) = io.pick_shard();
+                let on_shard_runtime = shard.is_primary()
+                    && tokio::runtime::Handle::try_current()
+                        .is_ok_and(|h| h.id() == shard.handle().id());
+                if on_shard_runtime {
+                    let setup = slot
+                        .meter
+                        .as_ref()
+                        .map(|(meter, uncapped)| (meter, *uncapped));
+                    let result =
+                        Connection::connect_staged_until(&endpoint, until, &cancel, setup).await;
+                    (Some(ShardContext::new(&io, shard, lease)), result)
+                } else {
+                    let owned = OwnedDial {
+                        ctx: ShardContext::new(&io, Arc::clone(&shard), lease),
+                        slot,
+                    };
+                    let dial_endpoint = endpoint.clone();
+                    let dial_cancel = cancel.clone();
+                    let task = AbortOnDrop(shard.handle().spawn(async move {
+                        let setup = owned
+                            .slot
+                            .meter
+                            .as_ref()
+                            .map(|(meter, uncapped)| (meter, *uncapped));
+                        let result = Connection::connect_staged_until(
+                            &dial_endpoint,
+                            until,
+                            &dial_cancel,
+                            setup,
+                        )
+                        .await;
+                        // Tuple fields drop left-to-right and `OwnedDial` drops `ctx` before
+                        // `slot`, so an abandoned JoinHandle or unpolled task always tears
+                        // down `Connection` and `ShardLease` before releasing `Slot`.
+                        (result, owned)
+                    }));
+                    match task.await {
+                        Ok((result, owned)) => {
+                            slot = owned.slot;
+                            (Some(owned.ctx), result)
+                        }
+                        Err(_) => return Err(Failure::Request(Error::Closed)),
+                    }
+                }
+            } else {
+                let setup = slot
+                    .meter
+                    .as_ref()
+                    .map(|(meter, uncapped)| (meter, *uncapped));
+                let result =
+                    Connection::connect_staged_until(&endpoint, until, &cancel, setup).await;
+                (None, result)
+            };
+            let conn = match dialed {
                 Ok(conn) => conn,
                 Err((stage, error)) => {
                     if let Some(report) = slot.report.take() {
@@ -3361,12 +3485,46 @@ impl Pool {
                         );
                     }
                     return slot
-                        .start(state, conn, config, usage, endpoint.host().to_owned())
+                        .start(
+                            state,
+                            conn,
+                            config,
+                            usage,
+                            endpoint.host().to_owned(),
+                            shard_ctx,
+                        )
                         .map(Some);
                 }
             }
             // Shutdown won the race with the handshake. Never publish its sender.
-            conn.quit().await;
+            if let Some(ctx) = shard_ctx {
+                let on_shard_runtime = ctx.shard.is_primary()
+                    && tokio::runtime::Handle::try_current()
+                        .is_ok_and(|h| h.id() == ctx.shard.handle().id());
+                if on_shard_runtime {
+                    conn.quit().await;
+                    drop(ctx);
+                    drop(slot);
+                } else {
+                    let shard_handle = ctx.shard.handle().clone();
+                    let mut owned = OwnedQuit {
+                        conn: Some(conn),
+                        ctx: Some(ctx),
+                        _slot: slot,
+                    };
+                    let handle = AbortOnDrop(shard_handle.spawn(async move {
+                        if let Some(conn) = owned.conn.take() {
+                            conn.quit().await;
+                        }
+                        owned.ctx.take();
+                        drop(owned);
+                    }));
+                    let _ = handle.await;
+                }
+            } else {
+                conn.quit().await;
+                drop(slot);
+            }
             Err(Failure::Request(Error::Closed))
         }
     }
@@ -3700,7 +3858,7 @@ impl Pool {
             reply: None,
             tag: Tag {
                 workload: Workload::Queue,
-                remember: false,
+                cache: CachePolicy::SkipMiss,
                 ..Tag::UNTRACKED
             },
             started: Instant::now(),
@@ -3865,6 +4023,42 @@ pub(crate) async fn join_all<F: Future>(futures: impl IntoIterator<Item = F>) {
     .await;
 }
 
+/// Aborts the spawned task if dropped before completion (e.g. a cancelled connect).
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+/// Single ordered teardown owner for a cross-shard dial task.
+///
+/// Capturing one struct (instead of separate variables) guarantees `ctx` drops before
+/// `slot` even if the task is dropped before its first poll.
+struct OwnedDial {
+    ctx: ShardContext,
+    slot: Slot,
+}
+
+/// Single ordered teardown owner for a cross-shard shutdown `QUIT` task.
+///
+/// Field declaration order guarantees `conn` and `ctx` drop before `_slot` both before
+/// the first poll and if cancelled mid-`quit`.
+struct OwnedQuit {
+    conn: Option<Connection>,
+    ctx: Option<ShardContext>,
+    _slot: Slot,
+}
+
+impl<T> Future for AbortOnDrop<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// `None` when the connection went away before this request was answered.
 async fn dispatch(tx: &mpsc::Sender<Request>, mut request: Request) -> Option<Reply> {
     let (reply, response) = oneshot::channel();
@@ -3914,6 +4108,7 @@ impl Slot {
 
     /// Registers the new connection's worker under `state` and hands this slot to it.
     /// [`Error::Closed`] when the runtime is shutting down and the worker cannot run.
+    #[allow(clippy::too_many_arguments)] // Worker handoff state, assembled in one place.
     fn start(
         mut self,
         mut state: MutexGuard<'_, State>,
@@ -3921,6 +4116,7 @@ impl Slot {
         config: PoolConfig,
         usage: Option<Arc<Usage>>,
         host: String,
+        shard: Option<ShardContext>,
     ) -> Result<(mpsc::Sender<Request>, Load, u32), Failure> {
         self.set_role(&mut state, Role::Serving);
         if let Some(id) = self.probe.take() {
@@ -3963,14 +4159,19 @@ impl Slot {
         // `state` is still locked. The task holds no slot yet, so that drop never locks.
         // The slot follows through `give` once the lock is released.
         let (give, take) = oneshot::channel::<Self>();
-        let task = tokio::spawn(async move {
+        let spawn_handle = shard.as_ref().map(|ctx| ctx.shard.handle().clone());
+        let worker_fut = async move {
             if let Ok(slot) = take.await {
                 run(
-                    slot, conn, rx, config, usage, host, owner, placement, detached,
+                    slot, conn, rx, config, usage, host, owner, placement, detached, shard,
                 )
                 .await;
             }
-        });
+        };
+        let task = match spawn_handle {
+            Some(handle) => crate::spawn_named_on("nntp-connection", &handle, worker_fut),
+            None => crate::spawn_named("nntp-connection", worker_fut),
+        };
         state.failed_at = None;
         state.connect_error = None;
         state.connected = true;
@@ -4212,6 +4413,29 @@ async fn settle(
     }
 }
 
+/// Live state of one connection worker, bundled so it can migrate cleanly across
+/// NNTP I/O shards between replies without dropping the socket or TLS state.
+///
+/// Field order is load-bearing: Rust drops fields in declaration order, so `conn`
+/// and `shard` must precede `slot` so the socket, TLS buffer accounting, and shard
+/// lease finish tearing down before `Slot::drop` frees occupancy and sends `Goodbye::Lost`.
+struct WorkerRun {
+    conn: Connection,
+    rx: mpsc::Receiver<Request>,
+    config: PoolConfig,
+    usage: Option<Arc<Usage>>,
+    host: String,
+    owner: Owner,
+    placed: watch::Receiver<Attribution>,
+    detached: bool,
+    in_flight: VecDeque<Request>,
+    parked: Option<Request>,
+    placing: bool,
+    handover_deadline: Option<tokio::time::Instant>,
+    shard: Option<ShardContext>,
+    slot: Slot,
+}
+
 /// Owns one connection: keeps up to `pipeline_depth` requests in flight and answers
 /// them in order. On idle timeout above the warm floor or when the pool lets go of it,
 /// it says QUIT and exits; it also exits when the provider hangs up or on a
@@ -4226,126 +4450,212 @@ async fn settle(
 /// connection counts for at the start.
 #[allow(clippy::too_many_arguments)] // One worker's whole context, passed once at spawn.
 async fn run(
-    mut slot: Slot,
-    mut conn: Connection,
-    mut rx: mpsc::Receiver<Request>,
+    slot: Slot,
+    conn: Connection,
+    rx: mpsc::Receiver<Request>,
     config: PoolConfig,
     usage: Option<Arc<Usage>>,
     host: String,
-    mut owner: Owner,
-    mut placed: watch::Receiver<Attribution>,
+    owner: Owner,
+    placed: watch::Receiver<Attribution>,
     detached: bool,
+    shard: Option<ShardContext>,
 ) {
-    let mut in_flight = VecDeque::with_capacity(config.pipeline_depth);
-    let mut parked: Option<Request> = None;
-    // Until the pool drops the worker, and with it the placement's sender.
-    let mut placing = true;
-    // Shared cutoff for all abandoned diagnostic replies on this worker after handover.
-    let mut handover_deadline: Option<tokio::time::Instant> = None;
+    let in_flight = VecDeque::with_capacity(config.pipeline_depth);
+    run_loop(WorkerRun {
+        slot,
+        conn,
+        rx,
+        config,
+        usage,
+        host,
+        owner,
+        placed,
+        detached,
+        in_flight,
+        parked: None,
+        placing: true,
+        handover_deadline: None,
+        shard,
+    })
+    .await;
+}
+
+/// Moves a live worker's TCP socket to `target` shard while keeping `Pool::abort` and
+/// `Slot` release invariants intact. Returns `Some(state)` to stay on the current shard,
+/// or `None` if migration succeeded or the socket failed to detach/re-attach.
+fn try_migrate(
+    mut state: WorkerRun,
+    target: Arc<crate::io_runtime::Shard>,
+    target_lease: ShardLease,
+) -> Option<WorkerRun> {
+    let listed = {
+        let pool = state.slot.lock();
+        !pool.closing
+            && (pool.workers.iter().any(|w| w.link.id == state.slot.id)
+                || pool.lent.iter().any(|w| w.link.id == state.slot.id))
+    };
+    if !listed {
+        return Some(state);
+    }
+    if state.conn.detach_tcp().is_err() {
+        return None;
+    }
+    let (give, take) = oneshot::channel::<WorkerRun>();
+    let pool_lock = Arc::clone(&state.slot.state);
+    let mut pool = pool_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let inner = &mut *pool;
+    if inner.closing {
+        drop(pool);
+        return state.conn.attach_tcp().ok().map(|()| state);
+    }
+    let worker = inner
+        .workers
+        .iter_mut()
+        .chain(inner.lent.iter_mut())
+        .find(|w| w.link.id == state.slot.id);
+    let Some(worker) = worker else {
+        drop(pool);
+        return state.conn.attach_tcp().ok().map(|()| state);
+    };
+    let task = crate::spawn_named_on("nntp-connection", target.handle(), async move {
+        if let Ok(mut migrated) = take.await
+            && migrated.conn.attach_tcp().is_ok()
+        {
+            run_loop(migrated).await;
+        }
+    });
+    worker.task = task.abort_handle();
+    drop(pool);
+    let runtime = state.shard.as_ref().and_then(|ctx| ctx.runtime.upgrade());
+    if let Some(ctx) = state.shard.as_mut() {
+        ctx.swap(target, target_lease);
+    }
+    if give.send(state).is_ok()
+        && let Some(runtime) = runtime
+    {
+        runtime.record_migration();
+    }
+    None
+}
+
+async fn run_loop(mut state: WorkerRun) {
     loop {
-        if in_flight.is_empty() {
-            let request = if let Some(request) = parked.take() {
+        if state.in_flight.is_empty() {
+            let request = if let Some(request) = state.parked.take() {
                 request
             } else {
-                settle(&mut conn, &mut owner, &mut placed).await;
-                if owner.is_none() {
-                    handover_deadline = None;
+                settle(&mut state.conn, &mut state.owner, &mut state.placed).await;
+                if state.owner.is_none() {
+                    state.handover_deadline = None;
                 }
-                conn.link().set(Phase::Idle);
+                state.conn.link().set(Phase::Idle);
                 let mut received = None;
                 let idle = tokio::select! {
                     biased;
-                    request = rx.recv() => {
+                    request = state.rx.recv() => {
                         received = request;
                         Idle::Received
                     }
-                    changed = placed.changed(), if placing => {
-                        placing = changed.is_ok();
+                    changed = state.placed.changed(), if state.placing => {
+                        state.placing = changed.is_ok();
                         Idle::Placed
                     }
-                    () = conn.hung_up() => Idle::HungUp,
-                    () = tokio::time::sleep(config.idle_timeout) => Idle::TimedOut,
+                    () = state.conn.hung_up() => Idle::HungUp,
+                    () = tokio::time::sleep(state.config.idle_timeout) => Idle::TimedOut,
                 };
                 match idle {
                     Idle::Placed => continue,
                     Idle::Received => {
                         let Some(request) = received else {
-                            slot.closing();
-                            settle(&mut conn, &mut owner, &mut placed).await;
-                            let quit = conn.quit_verified().await;
-                            slot.goodbye(quit);
+                            state.slot.closing();
+                            settle(&mut state.conn, &mut state.owner, &mut state.placed).await;
+                            let quit = state.conn.quit_verified().await;
+                            drop(state.shard);
+                            state.slot.goodbye(quit);
                             return;
                         };
                         request
                     }
                     Idle::HungUp => {
-                        drop(rx);
-                        slot.changed.notify_waiters();
-                        let reason = conn.hang_up_reason().await;
+                        drop(state.rx);
+                        state.slot.changed.notify_waiters();
+                        let reason = state.conn.hang_up_reason().await;
                         tracing::debug!(
-                            host = host.as_str(),
+                            host = state.host.as_str(),
                             %reason,
                             "provider closed an idle connection"
                         );
                         return;
                     }
                     Idle::TimedOut => {
-                        let floor = if usage.as_ref().is_some_and(|u| u.exhausted()) {
+                        let floor = if state.usage.as_ref().is_some_and(|u| u.exhausted()) {
                             0
                         } else {
-                            config.min_connections
+                            state.config.min_connections
                         };
-                        if slot.retire(&mut rx, floor) {
+                        if state.slot.retire(&mut state.rx, floor) {
                             // Closed before QUIT, so no request is sent to this connection.
-                            drop(rx);
-                            slot.closing();
-                            settle(&mut conn, &mut owner, &mut placed).await;
-                            let quit = conn.quit_verified().await;
-                            slot.goodbye(quit);
+                            drop(state.rx);
+                            state.slot.closing();
+                            settle(&mut state.conn, &mut state.owner, &mut state.placed).await;
+                            let quit = state.conn.quit_verified().await;
+                            drop(state.shard);
+                            state.slot.goodbye(quit);
                             return;
                         }
                         // A warm connection waits on, silent like a downloader's.
+                        if let Some(ctx) = state.shard.as_mut()
+                            && let Some((target, target_lease)) = ctx.maybe_rebalance()
+                        {
+                            match try_migrate(state, target, target_lease) {
+                                Some(stayed) => state = stayed,
+                                None => return,
+                            }
+                        }
                         continue;
                     }
                 }
             };
             let next = request.owner();
-            if next != owner {
+            if next != state.owner {
                 // Nothing is in flight: the switch falls between two owners' replies.
-                conn.attribute(
-                    request.diag.as_ref().map(|d| &d.meter),
-                    next.is_some_and(|(_, uncapped)| uncapped),
-                )
-                .await;
-                owner = next;
-                handover_deadline = None;
+                state
+                    .conn
+                    .attribute(
+                        request.diag.as_ref().map(|d| &d.meter),
+                        next.is_some_and(|(_, uncapped)| uncapped),
+                    )
+                    .await;
+                state.owner = next;
+                state.handover_deadline = None;
             }
-            enqueue(&mut conn, &mut in_flight, request);
+            enqueue(&mut state.conn, &mut state.in_flight, request);
         }
-        while in_flight.len() < config.pipeline_depth && parked.is_none() {
-            match rx.try_recv() {
-                Ok(request) if request.owner() == owner || request.left() => {
-                    enqueue(&mut conn, &mut in_flight, request);
+        while state.in_flight.len() < state.config.pipeline_depth && state.parked.is_none() {
+            match state.rx.try_recv() {
+                Ok(request) if request.owner() == state.owner || request.left() => {
+                    enqueue(&mut state.conn, &mut state.in_flight, request);
                 }
-                Ok(request) => parked = Some(request),
+                Ok(request) => state.parked = Some(request),
                 Err(_) => break,
             }
         }
-        if let Err(error) = conn.flush().await {
-            let head = in_flight.pop_front();
-            dropped(&host, &error, in_flight.len() + rx.len());
+        if let Err(error) = state.conn.flush().await {
+            let head = state.in_flight.pop_front();
+            dropped(&state.host, &error, state.in_flight.len() + state.rx.len());
             if let Some(request) = head {
                 request.answer(Err(error), Duration::ZERO, None, false);
             }
             return;
         }
-        let Some(mut request) = in_flight.pop_front() else {
+        let Some(mut request) = state.in_flight.pop_front() else {
             continue;
         };
         let provider = request.tag.provider;
         request.tag.step(Step::Reading { provider });
         let abandoned = request.left();
-        let link = Arc::clone(conn.link());
+        let link = Arc::clone(state.conn.link());
         link.set(if abandoned {
             Phase::Draining
         } else {
@@ -4354,22 +4664,29 @@ async fn run(
         let wait = request.tag.probe.as_ref().and_then(|p| p.wait.clone());
         let diag = request.diag.is_some();
         let progress = request.diag.as_ref().map(|d| Arc::clone(&d.progress));
-        conn.serve(wait, abandoned, diag, progress);
-        let before = conn.consumed();
+        state.conn.serve(wait, abandoned, diag, progress);
+        let before = state.conn.consumed();
         let head = diag.then(Instant::now);
         let mut reply_wait = None;
         let (result, cut) = {
             let (command, tag) = (&request.command, &request.tag);
             let read = async {
                 match command {
-                    Command::Body => conn
-                        .read_body_for(tag.workload, tag.progress.as_ref(), tag.expect, |wait| {
-                            reply_wait = Some(wait);
-                            tag.step(Step::Receiving { provider });
-                        })
+                    Command::Body => state
+                        .conn
+                        .read_body_for(
+                            tag.workload,
+                            tag.progress.as_ref(),
+                            tag.expect,
+                            tag.needs_size,
+                            |wait| {
+                                reply_wait = Some(wait);
+                                tag.step(Step::Receiving { provider });
+                            },
+                        )
                         .await
                         .map(Some),
-                    Command::Stat => conn.read_stat().await.map(|()| None),
+                    Command::Stat => state.conn.read_stat().await.map(|()| None),
                 }
             };
             let mut read = pin!(read);
@@ -4378,9 +4695,10 @@ async fn run(
             // never hold account slots or bandwidth; on an enabled pool they drain up to
             // `HANDOVER_DRAIN` before closing so permits and background work stay bounded.
             match (request.reply.as_mut(), request.diag.as_ref()) {
-                (_, Some(_)) if abandoned && detached => (Err(Error::Closed), true),
+                (_, Some(_)) if abandoned && state.detached => (Err(Error::Closed), true),
                 (_, Some(_)) if abandoned => {
-                    let deadline = *handover_deadline
+                    let deadline = *state
+                        .handover_deadline
                         .get_or_insert_with(|| tokio::time::Instant::now() + HANDOVER_DRAIN);
                     match tokio::time::timeout_at(deadline, &mut read).await {
                         Ok(result) => (result, false),
@@ -4408,10 +4726,10 @@ async fn run(
                     };
                     match left {
                         Ok(result) => (result, false),
-                        Err(()) if detached => (Err(Error::Closed), true),
+                        Err(()) if state.detached => (Err(Error::Closed), true),
                         Err(()) => {
                             link.leave();
-                            let deadline = *handover_deadline.get_or_insert_with(|| {
+                            let deadline = *state.handover_deadline.get_or_insert_with(|| {
                                 tokio::time::Instant::now() + HANDOVER_DRAIN
                             });
                             match tokio::time::timeout_at(deadline, &mut read).await {
@@ -4424,26 +4742,27 @@ async fn run(
                 (None, None) => (read.await, false),
             }
         };
-        let drain_cut = conn.served();
+        let drain_cut = state.conn.served();
         let timing = match request.command {
-            Command::Body => conn.timing(),
+            Command::Body => state.conn.timing(),
             Command::Stat => Timing::default(),
         };
         if let Some(diag) = request.diag.as_mut() {
             diag.head = head;
             diag.body_wait = timing.body_wait;
-            diag.wire_bytes = conn.consumed() - before;
+            diag.wire_bytes = state.conn.consumed() - before;
         }
         if cut {
             if let Some(diag) = request.diag.as_ref()
-                && (!detached || !diag.detached_armed.load(Ordering::Acquire))
+                && (!state.detached || !diag.detached_armed.load(Ordering::Acquire))
             {
                 begin_recovery_all(&diag.recovery, 1);
             }
             // Close the socket, finish TLS buffer accounting and free the slot before
             // delivering completions so the meter and occupied counts are settled.
-            drop(conn);
-            drop(slot);
+            drop(state.conn);
+            drop(state.shard);
+            drop(state.slot);
             request.answer(Err(Error::Closed), timing.decode, reply_wait, false);
             return;
         }
@@ -4453,12 +4772,20 @@ async fn run(
         if let Err(error) = &result
             && !reusable
         {
-            dropped(&host, error, in_flight.len() + rx.len());
+            dropped(&state.host, error, state.in_flight.len() + state.rx.len());
         }
         // A dropped receiver means the caller was cancelled; the reply is drained anyway.
         request.answer(result, timing.decode, reply_wait, drain_cut);
         if !reusable {
             return;
+        }
+        if let Some(ctx) = state.shard.as_mut()
+            && let Some((target, target_lease)) = ctx.maybe_rebalance()
+        {
+            match try_migrate(state, target, target_lease) {
+                Some(stayed) => state = stayed,
+                None => return,
+            }
         }
     }
 }
@@ -6135,8 +6462,8 @@ mod tests {
         );
 
         drop(load);
-        assert!(pool.stream_ready(Lane::Blocking, Some(1024), None));
-        assert!(!pool.stream_ready(Lane::Blocking, Some(1024), Some(id)));
+        assert!(pool.stream_ready(Lane::Blocking, Some(1024), None, false));
+        assert!(!pool.stream_ready(Lane::Blocking, Some(1024), Some(id), false));
         assert!(
             pool.has_fresh_fallback(None, STALL_SUSPECT_AGE),
             "sole recovered idle socket must be accepted when avoided id is unknown"
@@ -6161,10 +6488,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-            assert!(pool.stream_ready(Lane::Blocking, Some(1_000_000), None));
-            assert!(!pool.stream_ready(Lane::Blocking, Some(1_000_001), None));
+            assert!(pool.stream_ready(Lane::Blocking, Some(1_000_000), None, false));
+            assert!(!pool.stream_ready(Lane::Blocking, Some(1_000_001), None, false));
             drop(held);
-            assert!(pool.stream_ready(Lane::Blocking, Some(1_000_001), None));
+            assert!(pool.stream_ready(Lane::Blocking, Some(1_000_001), None, false));
         }
     }
 
@@ -6907,7 +7234,14 @@ mod tests {
         let handle = runtime.handle().clone();
         drop(runtime);
         let _entered = handle.enter();
-        let started = slot.start(pool.lock(), conn, pool.config, None, "127.0.0.1".into());
+        let started = slot.start(
+            pool.lock(),
+            conn,
+            pool.config,
+            None,
+            "127.0.0.1".into(),
+            None,
+        );
         assert!(matches!(started, Err(Failure::Request(Error::Closed))));
         assert_released(&pool);
         assert_eq!(pool.live(), 0);
@@ -6954,9 +7288,14 @@ mod tests {
         let (reserved, probe) = pool.lock().reserve_dials(1, 2, Instant::now());
         assert_eq!(reserved, 1);
         let slot = pool.slot(probe);
-        let Ok((_tx, load, _)) =
-            slot.start(pool.lock(), conn, pool.config, None, "127.0.0.1".into())
-        else {
+        let Ok((_tx, load, _)) = slot.start(
+            pool.lock(),
+            conn,
+            pool.config,
+            None,
+            "127.0.0.1".into(),
+            None,
+        ) else {
             panic!("a live runtime runs the worker");
         };
 
@@ -6977,5 +7316,247 @@ mod tests {
         drop(load);
         assert_released(&pool);
         assert_eq!(retired.occupied(), 0);
+    }
+
+    #[tokio::test]
+    async fn ramping_readahead_caps_wire_depth_by_connection_count() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let make_pool = |max_connections| {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                port,
+                crate::TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            Pool::new(
+                endpoint,
+                PoolConfig {
+                    max_connections,
+                    pipeline_depth: 4,
+                    idle_timeout: Duration::from_secs(5),
+                    min_connections: 0,
+                },
+                Downloads::new(max_connections * 4),
+            )
+            .unwrap()
+        };
+
+        let large = make_pool(10);
+        assert_eq!(large.readahead_weight(Some(750_000), true), 4);
+        assert_eq!(large.readahead_weight(Some(750_000), false), 1);
+        assert_eq!(large.readahead_weight(Some(4_000_000), true), 4);
+
+        let small = make_pool(6);
+        assert_eq!(small.readahead_weight(Some(750_000), true), 2);
+        assert_eq!(small.readahead_weight(Some(750_000), false), 1);
+        assert_eq!(small.readahead_weight(Some(4_000_000), true), 4);
+
+        // On >8 connections, ramping read-ahead requires 4 slots while blocking stays at 1.
+        let held = large
+            .admission()
+            .acquire(downloads::Request::Blocking, 37)
+            .await
+            .unwrap();
+        assert_eq!(large.admission().available_permits(), 3);
+        assert!(!large.stream_ready(Lane::ReadAhead, Some(750_000), None, true));
+        assert!(large.stream_ready(Lane::ReadAhead, Some(750_000), None, false));
+        assert!(large.stream_ready(Lane::Blocking, Some(750_000), None, true));
+        drop(held);
+
+        // On <=8 connections, ramping read-ahead requires 2 slots while blocking stays at 1.
+        let held = small
+            .admission()
+            .acquire(downloads::Request::Blocking, 23)
+            .await
+            .unwrap();
+        assert_eq!(small.admission().available_permits(), 1);
+        assert!(!small.stream_ready(Lane::ReadAhead, Some(750_000), None, true));
+        assert!(small.stream_ready(Lane::Blocking, Some(750_000), None, true));
+        drop(held);
+        let held = small
+            .admission()
+            .acquire(downloads::Request::Blocking, 22)
+            .await
+            .unwrap();
+        assert_eq!(small.admission().available_permits(), 2);
+        assert!(small.stream_ready(Lane::ReadAhead, Some(750_000), None, true));
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn dedicated_io_runtime_serves_tls_pipelined_bodies_and_cleans_up() {
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 16, 64 * 1024);
+        let server = infinidysk_testkit::LoopbackServer::start_tls(corpus.articles.clone())
+            .await
+            .unwrap();
+        let io = Arc::new(
+            IoRuntime::new(crate::io_runtime::IoRuntimeConfig::fixed(1)).expect("io runtime"),
+        );
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Unverified,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let pool = Arc::new(
+            Pool::with_own_downloads(
+                endpoint,
+                PoolConfig {
+                    max_connections: 4,
+                    pipeline_depth: 4,
+                    idle_timeout: Duration::from_secs(30),
+                    min_connections: 0,
+                },
+            )
+            .unwrap()
+            .with_io_runtime(Arc::clone(&io)),
+        );
+
+        let mut tasks = Vec::new();
+        for (i, article) in corpus.articles.iter().enumerate() {
+            let pool = Arc::clone(&pool);
+            let id = article.message_id.clone();
+            tasks.push(tokio::spawn(async move {
+                let body = pool.body(&id).await.unwrap();
+                (i, body.data)
+            }));
+        }
+        let mut received = vec![0_u8; corpus.data.len()];
+        for task in tasks {
+            let (i, data) = task.await.unwrap();
+            let start = i * 64 * 1024;
+            received[start..start + data.len()].copy_from_slice(&data);
+        }
+        assert_eq!(received, corpus.data);
+        assert_eq!(io.stats().active_shards, 1);
+
+        pool.close();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.occupied() > 0 {
+                let notified = pool.changed.notified();
+                let mut notified = pin!(notified);
+                notified.as_mut().enable();
+                if pool.occupied() == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("pool did not drain closed workers in time");
+        assert_released(&pool);
+        assert_eq!(io.stats().shard_connections, vec![0]);
+        io.shutdown_and_join();
+    }
+
+    #[tokio::test]
+    async fn dedicated_io_runtime_migrates_live_tls_socket_and_preserves_abort() {
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 24, 64 * 1024);
+        let server = infinidysk_testkit::LoopbackServer::start_tls(corpus.articles.clone())
+            .await
+            .unwrap();
+        let io = Arc::new(
+            IoRuntime::new(crate::io_runtime::IoRuntimeConfig {
+                min_shards: 1,
+                max_shards: 2,
+                scale_up_busy_pct: 1,
+                scale_up_window: Duration::from_millis(10),
+            })
+            .expect("io runtime"),
+        );
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Unverified,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let pool = Arc::new(
+            Pool::with_own_downloads(
+                endpoint,
+                PoolConfig {
+                    max_connections: 4,
+                    pipeline_depth: 4,
+                    idle_timeout: Duration::from_secs(30),
+                    min_connections: 0,
+                },
+            )
+            .unwrap()
+            .with_io_runtime(Arc::clone(&io)),
+        );
+        // Open 4 sockets upfront while shard 0 is idle so all 4 land on shard 0.
+        pool.prewarm(4).await;
+        assert_eq!(io.stats().active_shards, 1);
+        assert_eq!(io.stats().shard_connections, vec![4]);
+
+        // Drive continuous pipelined TLS reads across >250ms so shard 0 crosses 1% busy
+        // and triggers live socket migration to shard 1 mid-pipeline.
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(350) || io.stats().migrations == 0 {
+            let mut tasks = Vec::new();
+            for (i, article) in corpus.articles.iter().enumerate() {
+                let pool = Arc::clone(&pool);
+                let id = article.message_id.clone();
+                tasks.push(tokio::spawn(async move {
+                    let body = pool.body(&id).await.unwrap();
+                    (i, body.data)
+                }));
+            }
+            for task in tasks {
+                let (i, data) = task.await.unwrap();
+                let start = i * 64 * 1024;
+                assert_eq!(data.as_ref(), &corpus.data[start..start + data.len()]);
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                break;
+            }
+        }
+        let stats = io.stats();
+        assert_eq!(stats.active_shards, 2, "scaled up to 2 shards: {stats:?}");
+        assert!(
+            stats.migrations > 0,
+            "migrated at least one live socket: {stats:?}"
+        );
+
+        // `abort()` must still abort every worker, including migrated ones, releasing all slots.
+        pool.abort();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.occupied() > 0 {
+                let notified = pool.changed.notified();
+                let mut notified = pin!(notified);
+                notified.as_mut().enable();
+                if pool.occupied() == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("pool did not release aborted workers in time");
+        assert_released(&pool);
+        assert_eq!(io.stats().shard_connections, vec![0, 0]);
+        io.shutdown_and_join();
+    }
+
+    #[tokio::test]
+    async fn closed_io_runtime_fails_connect_and_releases_slot() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let io = Arc::new(
+            IoRuntime::new(crate::io_runtime::IoRuntimeConfig::fixed(1)).expect("io runtime"),
+        );
+        io.shutdown_and_join();
+        let pool = login_pool(server.addr().port(), 2).with_io_runtime(Arc::clone(&io));
+        let err = pool.stat("missing@test").await.unwrap_err();
+        assert!(matches!(err, Error::Closed), "unexpected error: {err:?}");
+        assert_released(&pool);
+        assert_eq!(io.stats().shard_connections, vec![0]);
     }
 }

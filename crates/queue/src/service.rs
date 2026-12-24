@@ -2,7 +2,7 @@
 //! `/content/<category>/<job>`.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use futures_util::FutureExt;
 use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob, media, name::fold};
 use infinidysk_db::{
-    Change, Db, FirstCheck, Handoff, HistoryEntry, Item, JobStatus, QueueEntry, now_ms,
+    Change, Db, FirstCheck, Handoff, HistoryEntry, Item, JobStatus, QueueEntry, Rejection, now_ms,
 };
 use infinidysk_nntp::Client;
 use tokio::sync::Notify;
@@ -31,10 +31,10 @@ const BACKOFF_MINUTES: [u64; 5] = [1, 2, 4, 8, 15];
 /// Upper bound on idle sleeps, so jobs waiting to retry start without a wake-up.
 const POLL: Duration = Duration::from_secs(5);
 const MAX_DUPLICATES: u32 = 99;
-/// Files whose first article id is compared against releases health had replaced.
-const REJECTED_PROBES: usize = 1000;
+/// Less than 1 MB of name text at the maximum component length.
+const MAX_REPORT_NAMES: usize = 4096;
 const REJECTED: &str =
-    "Rejected: this release was recently replaced because its articles are missing.";
+    "Rejected: this NZB shares an article with a release that health recently replaced.";
 /// Jobs importing at once unless configured.
 pub const CONCURRENCY: usize = 2;
 /// Config key holding the global pause, `true` or absent.
@@ -80,6 +80,25 @@ pub struct Submission<'a> {
     pub post_processing: i16,
 }
 
+/// Whether the submitted name is available for an alert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmissionName {
+    /// Check the original name for password markers.
+    Original,
+    /// A generated name, a partial path or a retry from History.
+    Unverified,
+}
+
+impl SubmissionName {
+    fn report_name(self, job: &Submission<'_>) -> Option<String> {
+        // WebDAV splits the decoded path into category and file name.
+        if self == Self::Unverified || names::has_password_marker(job.category) {
+            return None;
+        }
+        names::report_name(job.file_name)
+    }
+}
+
 /// Writes what an Arr imports a finished job from, outside the tree
 /// (`infinidysk-lab:docs/strm-support-proposal.md` §4.2).
 pub trait HandoffWriter: Send + Sync {
@@ -102,6 +121,8 @@ pub trait HandoffWriter: Send + Sync {
 /// A job to hand off, in `/content/<category>/<folder>`.
 pub struct HandoffJob<'a> {
     pub job: JobId,
+    /// The exact NZB and generation used to read committed omissions during import.
+    pub repair_source: Option<(BlobId, i64)>,
     pub category: &'a str,
     pub folder: &'a str,
     /// Media kinds the Arrs owning the category import.
@@ -156,10 +177,28 @@ pub struct Queue {
     /// An inspection is running; one at a time.
     inspecting: AtomicBool,
     observer: Option<ImportObserver>,
+    /// Only fresh submissions have the original spelling. A stored name may
+    /// have lost its password markers when an inner NZB replaced the original.
+    report_names: Mutex<BTreeMap<JobId, String>>,
+    /// Files that took a verified job name during deobfuscation.
+    verified_files: Mutex<BTreeSet<ItemId>>,
+    metadata_sink: OnceLock<MetadataSink>,
+}
+
+type MetadataSink = Box<dyn Fn(BlobId, u64, FileMeta) + Send + Sync>;
+
+/// Committed import details for notifications. The result carries the number of
+/// published files or a short reason without paths, credentials or provider errors.
+pub struct ImportReport<'a> {
+    pub id: JobId,
+    pub name: &'a str,
+    pub category: &'a str,
+    pub total_bytes: u64,
+    pub result: Result<usize, &'static str>,
 }
 
 /// Told when a job lands in history; see [`Queue::with_import_observer`].
-type ImportObserver = Box<dyn Fn(JobId, JobStatus) + Send + Sync>;
+type ImportObserver = Box<dyn Fn(ImportReport<'_>) + Send + Sync>;
 
 /// The one inspection that may run; dropping it admits the next.
 pub struct InspectionSlot<'a>(&'a Queue);
@@ -191,7 +230,8 @@ impl InspectionSlot<'_> {
         let mut inspector = Inspector::default();
         tokio::time::timeout_at(inspector.deadline(), async {
             for level in 0..=INNER_NZBS {
-                if queue.rejected(&job_name, &parsed).await? {
+                // A name match alone imports with a full check, which inspection does not run.
+                if queue.rejected(&job_name, &parsed).await? == Rejection::Articles {
                     return Ok(inspector.failed(FailureKind::Rejected, REJECTED.to_owned()));
                 }
                 let named = password
@@ -248,6 +288,37 @@ const RETRIED: usize = 2;
 const BYTES: usize = 3;
 const IMPORT_MS: usize = 4;
 
+/// Keep the detailed History message separate from the public reason.
+struct ImportFailure {
+    message: String,
+    reason: &'static str,
+}
+
+impl From<&'static str> for ImportFailure {
+    fn from(reason: &'static str) -> Self {
+        Self {
+            message: reason.to_owned(),
+            reason,
+        }
+    }
+}
+
+impl From<import::Error> for ImportFailure {
+    fn from(error: import::Error) -> Self {
+        let reason = match &error {
+            import::Error::Missing(_) => "Articles or archive volumes are missing.",
+            import::Error::Password(_) => "The archive password is missing or incorrect.",
+            import::Error::Unsupported(_) => "The archive format cannot be streamed.",
+            import::Error::Unrepairable(_) => "No supported content could be imported.",
+            _ => "The import failed. Open History for details.",
+        };
+        Self {
+            message: error.to_string(),
+            reason,
+        }
+    }
+}
+
 enum Outcome {
     Done {
         outputs: Vec<Output>,
@@ -255,12 +326,11 @@ enum Outcome {
         checks: Vec<Option<FirstCheck>>,
         /// Posting time, Unix seconds.
         released: Option<i64>,
-        /// The NZB found in the job's content that the files came from.
-        inner: Option<Inner>,
+        nzb: PublishedNzb,
     },
-    Failed(String),
+    Failed(ImportFailure),
     /// Failed after the attempt replaced the queued NZB; history names the replacement.
-    FailedAs(Box<QueueEntry>, String),
+    FailedAs(Box<QueueEntry>, ImportFailure),
     Retry(String),
     /// Waits for PAR2 repair `repair`, which wakes the job when it settles or is cancelled.
     AwaitRepair {
@@ -285,6 +355,12 @@ struct Running {
 struct Inner {
     xml: Vec<u8>,
     total_bytes: u64,
+}
+
+/// An inner NZB cannot inherit the wrapper's repair identity.
+enum PublishedNzb {
+    Queued(Option<(BlobId, i64)>),
+    Inner(Inner),
 }
 
 /// Snapshot of active imports across one watchdog tick for one job.
@@ -356,6 +432,9 @@ impl Queue {
             par2: AtomicBool::new(false),
             inspecting: AtomicBool::new(false),
             observer: None,
+            report_names: Mutex::default(),
+            verified_files: Mutex::default(),
+            metadata_sink: OnceLock::new(),
         }
     }
 
@@ -366,15 +445,47 @@ impl Queue {
     #[must_use]
     pub fn with_import_observer(
         mut self,
-        observer: impl Fn(JobId, JobStatus) + Send + Sync + 'static,
+        observer: impl Fn(ImportReport<'_>) + Send + Sync + 'static,
     ) -> Self {
         self.observer = Some(Box::new(observer));
         self
     }
 
-    fn observe(&self, id: JobId, status: JobStatus) {
+    fn report_names(&self) -> std::sync::MutexGuard<'_, BTreeMap<JobId, String>> {
+        self.report_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Deobfuscation can copy a job name into the video and its sidecars.
+    /// Only report such a name if we saw the original submission.
+    pub fn file_report_name<'a>(&self, file: &'a Item) -> &'a str {
+        if uses_job_name(file)
+            && !self
+                .verified_files
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&file.id)
+        {
+            return "Unnamed file";
+        }
+        &file.name
+    }
+
+    fn observe(
+        &self,
+        history: &HistoryEntry,
+        name: Option<&str>,
+        result: Result<usize, &'static str>,
+    ) {
         if let Some(observer) = &self.observer {
-            observer(id, status);
+            observer(ImportReport {
+                id: history.id,
+                name: name.unwrap_or("Unnamed NZB"),
+                category: &history.category,
+                total_bytes: history.total_bytes,
+                result,
+            });
         }
     }
 
@@ -425,6 +536,12 @@ impl Queue {
     /// `storage` from the mount. Set once, before [`Queue::run`].
     pub fn set_handoff(&self, writer: Arc<dyn HandoffWriter>) {
         let _ = self.handoff.set(writer);
+    }
+
+    /// Pass each newly committed file's metadata to the reader cache, tagged with
+    /// the blob epoch from before publication. Set once before starting the queue.
+    pub fn set_metadata_sink(&self, sink: impl Fn(BlobId, u64, FileMeta) + Send + Sync + 'static) {
+        let _ = self.metadata_sink.set(Box::new(sink));
     }
 
     /// Enable parked imports while their original articles are reconstructed.
@@ -542,8 +659,11 @@ impl Queue {
         // its token by the time the row goes, and a later claim no longer sees the row.
         let _serial = self.serial.lock().await;
         let removed = self.db.remove_job(id).await?;
-        if removed && let Some((_, running)) = self.lock_active().iter().find(|(j, _)| *j == id) {
-            running.removed.cancel();
+        if removed {
+            self.report_names().remove(&id);
+            if let Some((_, running)) = self.lock_active().iter().find(|(j, _)| *j == id) {
+                running.removed.cancel();
+            }
         }
         Ok(removed)
     }
@@ -571,20 +691,26 @@ impl Queue {
 
     /// Validates and stores an NZB (plain, gzip or bzip2) and queues it; an identical stored
     /// NZB is reused. The same content already
-    /// queued returns that job instead. An invalid NZB is recorded as failed and returns its
-    /// error; a release health rejected is recorded as failed and returns that job.
+    /// queued returns that job instead, before any rejection applies. An invalid NZB is
+    /// recorded as failed and returns its error. An NZB in which some file's first article id
+    /// matches one health remembers is recorded as failed and returns that job; a name-only
+    /// match queues for a full availability check on import.
     pub async fn enqueue_owned(&self, job: &Submission<'_>, raw: Vec<u8>) -> Result<JobId, Error> {
-        self.enqueue_with_unread_consent(job, raw, false).await
+        self.enqueue_with_unread_consent(job, raw, false, SubmissionName::Original)
+            .await
     }
 
     /// Records explicit consent for unread cleanup in shared categories. A duplicate
-    /// can withdraw consent, but cannot grant it to an existing job.
+    /// can withdraw consent, but cannot grant it to an existing job. The name
+    /// source affects notifications only.
     pub async fn enqueue_with_unread_consent(
         &self,
         job: &Submission<'_>,
         raw: Vec<u8>,
         consent: bool,
+        source: SubmissionName,
     ) -> Result<JobId, Error> {
+        let report_name = source.report_name(job);
         let checked = blocking(move || -> Result<_, nzb::Error> {
             let decompressed = match nzb::decompress(&raw)? {
                 Cow::Owned(xml) => Some(xml),
@@ -599,19 +725,35 @@ impl Queue {
         let (xml, parsed, content_hash) = match checked {
             Ok(valid) => valid,
             Err(error) => {
-                let job = self.refuse(job, 0, error.to_string()).await?;
+                let job = self
+                    .record_refusal(
+                        job,
+                        report_name,
+                        0,
+                        ImportFailure {
+                            message: error.to_string(),
+                            reason: "The NZB could not be read.",
+                        },
+                    )
+                    .await?;
                 return Err(Error::Invalid { job, error });
             }
         };
         let total_bytes = parsed.files.iter().map(nzb::File::bytes).sum();
         let job_name = names::job_name(job.file_name);
+        // Keep the batched queries outside the submission lock. A queued duplicate
+        // takes precedence over both a rejection and a lookup error.
+        let rejection = self.rejected(&job_name, &parsed).await;
         let _submit = self.submit.lock().await;
         if let Some(id) = self.db.duplicate_submission(&content_hash, consent).await? {
             tracing::info!(job = %id, "same NZB already queued; returning that job");
             return Ok(id);
         }
-        if self.rejected(&job_name, &parsed).await? {
-            return self.refuse(job, total_bytes, REJECTED.to_owned()).await;
+        // A name match alone queues; the import checks every article.
+        if rejection? == Rejection::Articles {
+            return self
+                .record_refusal(job, report_name, total_bytes, REJECTED.into())
+                .await;
         }
         let mut nzb_blob = BlobId::new();
         for id in self.db.nzbs_with_content(&content_hash).await? {
@@ -648,22 +790,58 @@ impl Queue {
             move || blob::encode_nzb(&xml)
         })
         .await?;
-        self.db
+        // Register before the row becomes claimable. Bound the cache even if
+        // a submission is cancelled during the write. A miss only hides a name.
+        if self.observer.is_some()
+            && let Some(name) = report_name
+        {
+            let mut names = self.report_names();
+            if names.len() >= MAX_REPORT_NAMES {
+                names.pop_first();
+            }
+            names.insert(entry.id, name);
+        }
+        if let Err(error) = self
+            .db
             .enqueue_with_unread_consent(&entry, &encoded, consent)
-            .await?;
+            .await
+        {
+            self.report_names().remove(&entry.id);
+            return Err(error.into());
+        }
         self.wake.notify_one();
         Ok(entry.id)
     }
 
-    /// Records a submission that never queues as a failed job, without its NZB.
+    /// Records an NZB fetch failure in History without queueing a job.
     pub async fn refuse(
         &self,
         job: &Submission<'_>,
         total_bytes: u64,
         reason: String,
+        source: SubmissionName,
+    ) -> Result<JobId, Error> {
+        self.record_refusal(
+            job,
+            source.report_name(job),
+            total_bytes,
+            ImportFailure {
+                message: reason,
+                reason: "The NZB could not be fetched.",
+            },
+        )
+        .await
+    }
+
+    async fn record_refusal(
+        &self,
+        job: &Submission<'_>,
+        report_name: Option<String>,
+        total_bytes: u64,
+        failure: ImportFailure,
     ) -> Result<JobId, Error> {
         let id = JobId::new();
-        tracing::warn!(job = %id, %reason, "NZB refused");
+        tracing::warn!(job = %id, reason = %failure.message, "NZB refused");
         let history = HistoryEntry {
             id,
             created_at: now_ms(),
@@ -673,28 +851,28 @@ impl Queue {
             status: JobStatus::Failed,
             total_bytes,
             download_seconds: 0,
-            fail_message: Some(reason),
+            fail_message: Some(failure.message),
             download_dir: None,
             nzb_blob: None,
             storage: None,
         };
         self.db.add_history(&history, &[], &[]).await?;
         self.count(FAILED, 1);
-        self.observe(id, JobStatus::Failed);
+        self.observe(&history, report_name.as_deref(), Err(failure.reason));
         Ok(id)
     }
 
-    /// Whether health asked an Arr to replace this release.
-    async fn rejected(&self, job_name: &str, parsed: &nzb::Nzb) -> Result<bool, Error> {
-        // Health remembers each rejected file's leading ids, so a file's first id is enough.
+    /// How this NZB matches a release health asked an Arr to replace. Called at
+    /// submission, at inspection and at each worker attempt, including for inner NZBs.
+    async fn rejected(&self, job_name: &str, parsed: &nzb::Nzb) -> Result<Rejection, Error> {
+        // Compare just the first id of each file. A late file may be the only match.
         let ids: Vec<&str> = parsed
             .files
             .iter()
             .filter_map(|f| f.segments.first())
-            .take(REJECTED_PROBES)
             .map(|s| s.id.as_str())
             .collect();
-        Ok(self.db.is_rejected(job_name, &ids, now_ms()).await?)
+        Ok(self.db.rejection(job_name, &ids, now_ms()).await?)
     }
 
     /// Queues a failed history job again from its stored NZB, as a new job.
@@ -722,7 +900,9 @@ impl Queue {
             priority: 0,
             post_processing: 0,
         };
-        self.enqueue_owned(&resubmit, xml).await
+        // History can hold a rewritten filename, even if it no longer has a marker.
+        self.enqueue_with_unread_consent(&resubmit, xml, false, SubmissionName::Unverified)
+            .await
     }
 
     /// Imports jobs as they become due, up to the concurrency limit at once, forever.
@@ -734,7 +914,9 @@ impl Queue {
                     break;
                 };
                 let queue = Arc::clone(self);
-                running.spawn(async move { queue.process(job, claimed).await });
+                infinidysk_nntp::spawn_named_in(&mut running, "queue-job", async move {
+                    queue.process(job, claimed).await;
+                });
             }
             tokio::select! {
                 Some(_) = running.join_next() => {}
@@ -802,7 +984,10 @@ impl Queue {
                     .unwrap_or("unknown");
                 tracing::error!(job = %job.id, panic = message, "import crashed");
                 let _serial = self.serial.lock().await;
-                let reason = "internal error while importing".to_owned();
+                let reason = ImportFailure {
+                    message: "internal error while importing".into(),
+                    reason: "Internal error while importing.",
+                };
                 match self.fail(&job, started, reason).await {
                     Ok(()) => true,
                     Err(error) => {
@@ -853,7 +1038,7 @@ impl Queue {
             Outcome::Failed(reason) => self.fail(job, started, reason).await,
             Outcome::FailedAs(failed, reason) => self.fail(&failed, started, reason).await,
             Outcome::Stuck if job.stuck_count.saturating_add(1) >= STUCK_LIMIT => {
-                let reason = "Import stalled three times.".to_owned();
+                let reason = "Import stalled three times.".into();
                 self.fail(job, started, reason).await
             }
             Outcome::Stuck => {
@@ -868,9 +1053,9 @@ impl Queue {
                 outputs,
                 checks,
                 released,
-                inner,
+                nzb,
             } => {
-                self.publish(job, started, &outputs, &checks, released, inner)
+                self.publish(job, started, outputs, &checks, released, nzb)
                     .await
             }
             Outcome::Removed => {
@@ -905,27 +1090,33 @@ impl Queue {
     }
 
     /// Moves `job` to failed history; the caller holds `serial`.
-    async fn fail(&self, job: &QueueEntry, started: Instant, reason: String) -> Result<(), Error> {
-        tracing::warn!(job = %job.id, %reason, "import failed");
-        let history = history(job, started, JobStatus::Failed, Some(reason), None);
+    async fn fail(
+        &self,
+        job: &QueueEntry,
+        started: Instant,
+        failure: ImportFailure,
+    ) -> Result<(), Error> {
+        tracing::warn!(job = %job.id, reason = %failure.message, "import failed");
+        let history = history(job, started, JobStatus::Failed, Some(failure.message), None);
         if self.db.finish_job(&history, &[], &[], &[], &[]).await? {
             self.count(FAILED, 1);
             self.count(IMPORT_MS, elapsed_ms(started));
-            self.observe(job.id, JobStatus::Failed);
+            let name = self.report_names().remove(&job.id);
+            self.observe(&history, name.as_deref(), Err(failure.reason));
         }
         Ok(())
     }
 
     /// Writes a successful import's folder, files and history; the caller holds `serial`,
-    /// so the folder found free stays free until the write. `inner` replaces the job's NZB.
+    /// so the folder found free stays free until the write.
     async fn publish(
         &self,
         job: &QueueEntry,
         started: Instant,
-        outputs: &[Output],
+        outputs: Vec<Output>,
         checks: &[Option<FirstCheck>],
         released: Option<i64>,
-        inner: Option<Inner>,
+        nzb: PublishedNzb,
     ) -> Result<(), Error> {
         let content = self
             .db
@@ -936,13 +1127,16 @@ impl Queue {
         let category = self.dir(&content, &category).await?;
         let Some(dir) = self.free_dir(&category, &job.job_name).await? else {
             let reason = "Duplicate NZB: the download folder for this NZB already exists.";
-            return self.fail(job, started, reason.to_owned()).await;
+            return self.fail(job, started, reason.into()).await;
         };
-        let nzb_blob = inner.as_ref().map_or(job.nzb_blob, |_| BlobId::new());
+        let (nzb_blob, repair_source) = match &nzb {
+            PublishedNzb::Queued(source) => (job.nzb_blob, *source),
+            PublishedNzb::Inner(_) => (BlobId::new(), None),
+        };
         let (items, mut blobs, files) = tree(dir, nzb_blob, released, outputs)?;
         let count = files.len();
         let mut history = history(job, started, JobStatus::Completed, None, Some(items[0].id));
-        if let Some(inner) = inner {
+        if let PublishedNzb::Inner(inner) = nzb {
             // A retry from history must not open the inner NZB's files with the wrapper's password.
             history.file_name = names::without_password(&job.file_name);
             history.nzb_blob = Some(nzb_blob);
@@ -957,15 +1151,16 @@ impl Queue {
             let kinds = rules.owners.get(&job.category.to_lowercase());
             let request = HandoffJob {
                 job: job.id,
+                repair_source,
                 category: &category.name,
                 folder: &items[0].name,
                 kinds: kinds.map_or(&[], Vec::as_slice),
                 files: files
                     .iter()
-                    .map(|&(item, i)| HandoffFile {
-                        item,
-                        path: &outputs[i].path,
-                        meta: &outputs[i].meta,
+                    .map(|file| HandoffFile {
+                        item: file.item,
+                        path: &file.output.path,
+                        meta: &file.output.meta,
                     })
                     .collect(),
             };
@@ -978,8 +1173,11 @@ impl Queue {
         let blobs: Vec<(BlobId, &[u8])> = blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
         let checks: Vec<(ItemId, FirstCheck)> = files
             .iter()
-            .filter_map(|&(item, i)| Some((item, checks.get(i)?.clone()?)))
+            .filter_map(|file| Some((file.item, checks.get(file.index)?.clone()?)))
             .collect();
+        // A health write can replace the blob as soon as finish_job commits.
+        // Never tag the original metadata with a later epoch.
+        let epoch = self.db.blob_epoch();
         let finished = self
             .db
             .finish_job(&history, &items, &blobs, &checks, handoffs)
@@ -990,11 +1188,32 @@ impl Queue {
             writer.discard(written);
         }
         if finished? {
+            if let Some(sink) = self.metadata_sink.get() {
+                for file in files {
+                    sink(file.blob, epoch, file.output.meta);
+                }
+            }
             tracing::info!(job = %job.id, files = count, "import completed");
             self.count(COMPLETED, 1);
             self.count(BYTES, history.total_bytes);
             self.count(IMPORT_MS, elapsed_ms(started));
-            self.observe(job.id, JobStatus::Completed);
+            let name = self.report_names().remove(&job.id);
+            if name.as_deref() == Some(job.job_name.as_str()) {
+                let mut verified = self
+                    .verified_files
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for item in items
+                    .iter()
+                    .filter(|i| i.kind != ItemKind::Directory && uses_job_name(i))
+                {
+                    if verified.len() >= MAX_REPORT_NAMES {
+                        verified.pop_first();
+                    }
+                    verified.insert(item.id);
+                }
+            }
+            self.observe(&history, name.as_deref(), Ok(count));
         } else {
             tracing::info!(job = %job.id, "job removed while importing; result discarded");
         }
@@ -1044,27 +1263,50 @@ impl Queue {
                     "The stored NZB changed before the import.".to_owned(),
                 ));
             }
-            return Ok(Outcome::Failed(
-                "The NZB is missing from storage.".to_owned(),
-            ));
+            return Ok(Outcome::Failed("The NZB is missing from storage.".into()));
+        };
+        let omitted = if let Some(source) = source.as_ref().filter(|_| prior_success.is_some()) {
+            self.db.omitted_ranges(source).await?
+        } else {
+            Vec::new()
         };
         let decoded =
             blocking(move || -> Result<_, Error> { Ok(nzb::parse(&blob::decode_nzb(&raw)?)?) })
                 .await;
         let mut parsed = match decoded {
             Ok(parsed) => parsed,
-            Err(error) => return Ok(Outcome::Failed(error.to_string())),
+            Err(error) => {
+                return Ok(Outcome::Failed(ImportFailure {
+                    message: error.to_string(),
+                    reason: "The stored NZB could not be read.",
+                }));
+            }
         };
-        let rules = Arc::clone(&self.rules.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut rules = Arc::clone(&self.rules.lock().unwrap_or_else(PoisonError::into_inner));
         let mut inner: Option<Inner> = None;
         for _ in 0..=INNER_NZBS {
-            // A job queued before health rejected its release.
-            if self.rejected(&job.job_name, &parsed).await? {
-                return Ok(Outcome::Failed(REJECTED.to_owned()));
+            // Classified once per attempt and per inner NZB, before its import starts. A
+            // rejection health records while the import runs does not stop its publication.
+            match self.rejected(&job.job_name, &parsed).await? {
+                // A job queued before health rejected its release.
+                Rejection::Articles => return Ok(Outcome::Failed(REJECTED.into())),
+                // The same name may be a new upload: check every article, for this job only.
+                Rejection::Name if rules.check_percent < 100 => {
+                    tracing::info!(
+                        job = %job.id,
+                        "name matches a release health recently replaced; checking every article"
+                    );
+                    Arc::make_mut(&mut rules).check_percent = 100;
+                }
+                Rejection::Name | Rejection::None => {}
             }
             // The password in the job's name opens what the job posted, not an inner NZB's files.
             let named = names::password(&job.file_name).filter(|_| inner.is_none());
             let password = named.or_else(|| parsed.meta("password").next());
+            let repair_source = source
+                .as_ref()
+                .filter(|_| inner.is_none())
+                .map(|source| (source.nzb(), source.generation()));
             let imported = tokio::select! {
                 // A removal wins before the import sends its first request.
                 biased;
@@ -1079,11 +1321,9 @@ impl Queue {
                     password,
                     Arc::clone(progress),
                     self.verifier.get().map(|v| &**v as &dyn Verifier),
-                    source
-                        .as_ref()
-                        .filter(|_| inner.is_none())
-                        .map(|source| (source.nzb(), source.generation())),
+                    repair_source,
                     source.is_some(),
+                    if inner.is_none() { &omitted } else { &[] },
                 ) => imported,
             };
             let raw = match imported {
@@ -1099,16 +1339,16 @@ impl Queue {
                         outputs,
                         checks,
                         released: parsed.files.iter().filter_map(|f| f.date).min(),
-                        inner,
+                        nzb: inner.map_or(PublishedNzb::Queued(repair_source), PublishedNzb::Inner),
                     });
                 }
                 Ok(Imported::Nzb(raw)) => raw,
                 Err(import::Error::Retry(error)) => return Ok(Outcome::Retry(error.to_string())),
                 Err(
-                    import::Error::Unrepairable(reason)
-                    | import::Error::Password(reason)
-                    | import::Error::Unsupported(reason),
-                ) => return Ok(Outcome::Failed(reason)),
+                    error @ (import::Error::Unrepairable(_)
+                    | import::Error::Password(_)
+                    | import::Error::Unsupported(_)),
+                ) => return Ok(Outcome::Failed(error.into())),
                 Err(error) if let Some(source) = &source => {
                     let mut failed = job.clone();
                     if let Some(inner) = inner {
@@ -1169,16 +1409,21 @@ impl Queue {
                             Err(error) => return Err(error.into()),
                         }
                     }
-                    return Ok(Outcome::FailedAs(Box::new(failed), error.to_string()));
+                    return Ok(Outcome::FailedAs(Box::new(failed), error.into()));
                 }
-                Err(error) => return Ok(Outcome::Failed(error.to_string())),
+                Err(error) => return Ok(Outcome::Failed(error.into())),
             };
             let xml = match parse_inner(raw).await {
                 Ok((xml, next)) => {
                     parsed = next;
                     xml
                 }
-                Err(message) => return Ok(Outcome::Failed(message)),
+                Err(message) => {
+                    return Ok(Outcome::Failed(ImportFailure {
+                        message,
+                        reason: "The nested NZB could not be read.",
+                    }));
+                }
             };
             tracing::info!(job = %job.id, "the download is an NZB file; importing that NZB");
             inner = Some(Inner {
@@ -1186,7 +1431,7 @@ impl Queue {
                 total_bytes: parsed.files.iter().map(nzb::File::bytes).sum(),
             });
         }
-        Ok(Outcome::Failed(NESTED_TOO_DEEP.to_owned()))
+        Ok(Outcome::Failed(NESTED_TOO_DEEP.into()))
     }
 
     /// Returns once `progress` stood still for the stall timeout. Time with a free
@@ -1354,8 +1599,13 @@ impl Queue {
 }
 
 type Blobs = Vec<(BlobId, Vec<u8>)>;
-/// Each file's id with the index of its output.
-type Files = Vec<(ItemId, usize)>;
+
+struct ImportedFile {
+    item: ItemId,
+    blob: BlobId,
+    index: usize,
+    output: Output,
+}
 
 /// The job directory, its subdirectories and files (parents first), metadata blobs and
 /// files; `released` is the posting time in Unix seconds.
@@ -1363,14 +1613,14 @@ fn tree(
     mut dir: Item,
     nzb: BlobId,
     released: Option<i64>,
-    outputs: &[Output],
-) -> Result<(Vec<Item>, Blobs, Files), Error> {
+    outputs: Vec<Output>,
+) -> Result<(Vec<Item>, Blobs, Vec<ImportedFile>), Error> {
     dir.nzb_blob = Some(nzb);
     let mut items = vec![dir];
     let mut dirs: HashMap<Vec<String>, usize> = HashMap::new();
     let mut blobs = Vec::with_capacity(outputs.len());
     let mut files = Vec::with_capacity(outputs.len());
-    for (index, output) in outputs.iter().enumerate() {
+    for (index, output) in outputs.into_iter().enumerate() {
         let Some((file, parents)) = output.path.split_last() else {
             continue;
         };
@@ -1400,10 +1650,42 @@ fn tree(
         item.nzb_blob = Some(nzb);
         item.release_date = released.map(|s| s.saturating_mul(1000));
         blobs.push((id, blob::encode_meta(&output.meta)?));
-        files.push((item.id, index));
+        files.push(ImportedFile {
+            item: item.id,
+            blob: id,
+            index,
+            output,
+        });
         items.push(item);
     }
     Ok((items, blobs, files))
+}
+
+/// The job folder in `/content/<category>/<job>/…` and the file can each
+/// have their own duplicate suffix. Sidecars can have multiple extensions.
+fn uses_job_name(file: &Item) -> bool {
+    fn without_duplicate(name: &str, max: u32) -> Option<&str> {
+        let (stem, digits) = name.strip_suffix(')')?.rsplit_once(" (")?;
+        if digits.starts_with(['0', '+']) {
+            return None;
+        }
+        (2..=max).contains(&digits.parse().ok()?).then_some(stem)
+    }
+
+    let Some(folder) = file.path.split('/').nth(3) else {
+        return false;
+    };
+    let duplicate = file
+        .name
+        .rsplit_once('.')
+        .and_then(|(stem, _)| without_duplicate(stem, u32::MAX));
+    let matches = |job: &str| {
+        file.name
+            .strip_prefix(job)
+            .is_some_and(|s| s.starts_with('.'))
+            || duplicate == Some(job)
+    };
+    matches(folder) || without_duplicate(folder, MAX_DUPLICATES).is_some_and(matches)
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -1531,7 +1813,7 @@ mod tests {
         let observed = Arc::new(AtomicUsize::new(0));
         let queue = Arc::new(Queue::new(db, Arc::new(client)).with_import_observer({
             let observed = Arc::clone(&observed);
-            move |_, _| {
+            move |_| {
                 observed.fetch_add(1, Ordering::Relaxed);
             }
         }));

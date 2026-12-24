@@ -59,25 +59,27 @@ async fn an_omitted_repair_must_match_its_exact_posted_range_and_file_length() {
 }
 
 #[tokio::test]
-async fn damaged_local_bytes_do_not_mask_a_definitive_health_miss() {
+async fn damaged_local_bytes_do_not_mask_a_definitive_miss_outside_playback() {
     let server = LoopbackServer::start([]).await.unwrap();
     let client = Client::new([provider(server.addr().port(), 0, None, &Downloads::new(1))]);
     client.set_repairs(Box::new(|_| {
         Some(Box::pin(async { Err(Error::DamagedRepair(0)) }))
     }));
-    // Distinct IDs keep a cached miss from answering a later check.
-    assert!(matches!(
-        client
-            .body("missing-body@test", Workload::Health, None)
-            .await,
-        Err(Error::NotFound)
-    ));
-    assert!(matches!(
-        client
-            .stat("missing-stat@test", Workload::Health, None)
-            .await,
-        Err(Error::NotFound)
-    ));
+    for workload in [Workload::Health, Workload::Queue] {
+        // Distinct IDs keep a cached miss from answering a later check.
+        assert!(matches!(
+            client
+                .body(&format!("body-{workload:?}@test"), workload, None)
+                .await,
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            client
+                .stat(&format!("stat-{workload:?}@test"), workload, None)
+                .await,
+            Err(Error::NotFound)
+        ));
+    }
     assert!(matches!(
         client
             .body("missing-stream@test", Workload::Stream, None)
@@ -591,6 +593,57 @@ fn corrupted(article: &Article) -> Article {
     article
 }
 
+/// Repair and the one-time importers read an article by its posted file size: a copy without
+/// one is corrupt to them, so the next provider is asked. Other readers take it.
+#[tokio::test]
+async fn readers_that_need_the_file_size_pass_over_a_copy_without_it() {
+    let whole = infinidysk_testkit::post("s", "a.bin", &[7; 100], 100).remove(0);
+    let id = whole.message_id.as_str();
+    let header = |size: &str| {
+        let mut article = whole.clone();
+        let wire = &mut article.wire;
+        let at = wire.windows(9).position(|w| w == b" size=100").unwrap();
+        wire.splice(at..at + 9, size.bytes());
+        article
+    };
+    let mut empty = whole.clone();
+    empty.wire = b"=ybegin line=128 name=a.bin\r\n=yend size=0\r\n.\r\n".to_vec();
+    let sized = LoopbackServer::start([whole.clone()]).await.unwrap();
+    // `(first provider's copy, whether it posts a size)`.
+    for (first, posts_size) in [
+        (header(""), false),
+        (empty, false),
+        (header(" size=0"), true),
+    ] {
+        let first = LoopbackServer::start([first]).await.unwrap();
+        let downloads = Downloads::new(4);
+        let alone = Client::new([provider(first.addr().port(), 0, None, &downloads)]);
+        let both = Client::new([
+            provider(first.addr().port(), 0, None, &downloads),
+            provider(sized.addr().port(), 1, None, &downloads),
+        ]);
+        assert_eq!(body(&both, id).await.unwrap().file_size, 0);
+        for (client, rescued) in [(&alone, false), (&both, true)] {
+            for result in [
+                client.sized_body(id).await,
+                client.migration_body(id).await,
+                client.repair_body(id, None, None, None).await,
+                client
+                    .provider_body_placed_within(id, Workload::Health, None, None, None)
+                    .await,
+            ] {
+                if posts_size {
+                    assert_eq!(result.unwrap().file_size, 0);
+                } else if rescued {
+                    assert_eq!(result.unwrap().file_size, 100);
+                } else {
+                    std::assert_matches!(result, Err(Error::Yenc("missing =ybegin size")));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Kind {
     Dropping,
@@ -897,6 +950,16 @@ async fn fragmented_part_headers_preserve_identity_checks() {
     ];
     check_identity(split.clone(), data, Expect::at(begin), Expect::at(0)).await;
     check_identity(split, data, exact, Expect::exact(begin, len - 1)).await;
+
+    // Swapped `=ypart` (`begin > end`): withholds progress until end-of-body confirms
+    // `decoded == begin - end + 1`, fails with Placement on wrong Expect without sending
+    // progress, and keeps the connection reusable for the next reply.
+    let swapped_part = format!("=ypart begin={size} end={}\r\n", begin + 1);
+    let swapped_split = vec![
+        [&head[..], swapped_part.as_bytes(), &tail[..32]].concat(),
+        tail[32..].to_vec(),
+    ];
+    check_identity(swapped_split, data, exact, Expect::at(0)).await;
 
     // No `=ypart`: the offset is 0, checked at the first decoded byte.
     let data = b"abcdefgh";
@@ -1590,6 +1653,129 @@ async fn playback_finds_a_connection_imports_leave_free() {
     }
 }
 
+/// Polls `future` once and requires it to wait.
+async fn assert_waits<F: Future + Unpin>(future: &mut F, case: &str) {
+    tokio::select! {
+        biased;
+        _ = future => panic!("{case}: finished without a free slot"),
+        () = std::future::ready(()) => {}
+    }
+}
+
+#[tokio::test]
+async fn playback_progresses_while_background_work_fills_a_small_pool() {
+    const PLAYBACK: usize = 4;
+    let corpus = Corpus::generate(1025, PLAYBACK + 1, ARTICLE_SIZE);
+    let payload = |index: usize| &corpus.data[index * ARTICLE_SIZE..][..ARTICLE_SIZE];
+    let playback_id = &corpus.articles[PLAYBACK].message_id;
+    let probes = [
+        (Workload::Health, false),
+        (Workload::Health, true),
+        (Workload::Queue, true),
+    ];
+    for (connections, (workload, stat)) in
+        (1..=4).flat_map(|connections| probes.map(|probe| (connections, probe)))
+    {
+        let command = if stat { "STAT" } else { "BODY" };
+        let case = format!("{connections} connections, {} {command}", workload.label());
+        // Four connections keep one back for playback; smaller pools have no reserve.
+        let held = connections.min(3);
+        let scenario = async {
+            let server = LoopbackServer::start(corpus.articles.clone())
+                .await
+                .unwrap();
+            let port = server.addr().port();
+            let downloads = Downloads::new(connections);
+            // Longer than a whole case, so no transport timeout can free a held slot.
+            let timeout = Duration::from_secs(10);
+            let endpoint = Endpoint::new("127.0.0.1", port, TlsMode::Plain, None, timeout).unwrap();
+            let config = PoolConfig {
+                max_connections: connections,
+                pipeline_depth: 1,
+                idle_timeout: timeout,
+                min_connections: 0,
+            };
+            let client = Arc::new(Client::new([Provider {
+                pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+                ..provider(port, 0, None, &downloads)
+            }]));
+            let hold = |index: usize| {
+                let id = &corpus.articles[index].message_id;
+                if stat {
+                    server.hold_stat(id)
+                } else {
+                    server.hold_article(id)
+                }
+            };
+            // A BODY as PAR2 repair reads it, or an availability check.
+            let background = |index: usize| {
+                let client = Arc::clone(&client);
+                let id = corpus.articles[index].message_id.clone();
+                Box::pin(async move {
+                    let result = if stat {
+                        client.stat(&id, workload, None).await.map(|()| None)
+                    } else {
+                        client
+                            .provider_body_placed_within(&id, workload, None, None, None)
+                            .await
+                            .map(|body| Some(body.data))
+                    };
+                    (index, result.unwrap())
+                })
+            };
+
+            let mut tasks = tokio::task::JoinSet::new();
+            let mut releases = Vec::new();
+            for index in 0..held {
+                let (arrived, release) = hold(index);
+                tasks.spawn(background(index));
+                arrived.await.unwrap();
+                releases.push(release);
+            }
+            // One more queues ahead of playback. Its reply is held too, so playback
+            // cannot finish if it takes the slot playback needs.
+            let (_arrived, release) = hold(held);
+            releases.push(release);
+            let mut competitor = background(held);
+            assert_waits(&mut competitor, &case).await;
+            tasks.spawn(competitor);
+            assert_eq!(client.background_free_permits(), Some(0), "{case}");
+            assert_eq!(client.free_permits(), Some(connections - held), "{case}");
+
+            let mut playback = Box::pin(body(&client, playback_id));
+            if connections == held {
+                assert_waits(&mut playback, &case).await;
+                releases.remove(0).send(()).unwrap();
+            }
+            assert_eq!(playback.await.unwrap().data, payload(PLAYBACK), "{case}");
+
+            // Each send succeeds only while the server still holds that reply.
+            for release in releases {
+                release.send(()).unwrap();
+            }
+            while let Some(task) = tasks.join_next().await {
+                let (index, data) = task.unwrap();
+                if let Some(data) = data {
+                    assert_eq!(data, payload(index), "{case}");
+                }
+            }
+            // The wait left no remembered miss: the same article is asked for again.
+            let again = body(&client, playback_id).await.unwrap();
+            assert_eq!(again.data, payload(PLAYBACK), "{case}");
+            assert_eq!(server.body_counts()[playback_id], 2, "{case}");
+            assert_eq!(client.missing_hits(), 0, "{case}");
+
+            assert_eq!(client.free_permits(), Some(connections), "{case}");
+            assert_eq!(client.background_free_permits(), Some(held), "{case}");
+            assert_eq!(downloads.available_permits(), connections, "{case}");
+            assert_eq!(client.stats()[0].busy, 0, "{case}");
+        };
+        tokio::time::timeout(Duration::from_secs(5), scenario)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: stalled"));
+    }
+}
+
 #[tokio::test]
 async fn pipelined_requests_count_once_per_connection() {
     let corpus = Corpus::generate(1025, 4, 2_000_000);
@@ -1770,6 +1956,43 @@ async fn exhausted_provider_does_not_mask_not_found_or_corrupt_answers() {
     ));
     assert_eq!(empty.body_commands(), 1);
 
+    // Migration cannot commit a permanent skip based on that cached miss.
+    std::assert_matches!(
+        client.body(missing_id, Workload::Queue, None).await,
+        Err(Error::NotFound)
+    );
+    std::assert_matches!(
+        client.migration_body(missing_id).await,
+        Err(Error::QuotaExhausted)
+    );
+    // Neither can a repair, while other provider-only reads keep the plain answer.
+    std::assert_matches!(
+        client.repair_body(missing_id, None, None, None).await,
+        Err(Error::PartialQuota(answer)) if matches!(*answer, Error::NotFound)
+    );
+    std::assert_matches!(
+        client
+            .provider_body_within(missing_id, Workload::Health, None, None)
+            .await,
+        Err(Error::NotFound)
+    );
+    assert_eq!(empty.body_commands(), 1);
+    assert_eq!(full.body_commands(), 0);
+
+    // A later sibling's 430 covers the exhausted provider's backbone too.
+    let mut exhausted = metered(&full, "quota", 0, &exhausted_usage);
+    exhausted.backbone = Some("shared".into());
+    let client = Client::new([
+        exhausted,
+        provider(empty.addr().port(), 1, Some("shared"), &downloads),
+    ]);
+    std::assert_matches!(
+        client.migration_body(missing_id).await,
+        Err(Error::NotFound)
+    );
+    assert_eq!(empty.body_commands(), 2);
+    assert_eq!(full.body_commands(), 0);
+
     // 2. Exhausted provider + healthy corrupt copy returns the corrupt error, not Unavailable.
     let client = Client::new([
         metered(&full, "quota", 0, &exhausted_usage),
@@ -1781,6 +2004,16 @@ async fn exhausted_provider_does_not_mask_not_found_or_corrupt_answers() {
     ));
     assert_eq!(full.body_commands(), 0);
     assert_eq!(corrupt.body_commands(), 1);
+    std::assert_matches!(
+        client.migration_body(missing_id).await,
+        Err(Error::QuotaExhausted)
+    );
+    std::assert_matches!(
+        client.repair_body(missing_id, None, None, None).await,
+        Err(Error::PartialQuota(answer)) if matches!(*answer, Error::CrcMismatch { .. })
+    );
+    assert_eq!(corrupt.body_commands(), 3);
+    assert_eq!(full.body_commands(), 0);
 
     // 3. Multiple exhausted providers with no healthy provider return QuotaExhausted.
     let client = Client::new([
@@ -4070,4 +4303,94 @@ async fn custom_provider_endpoint_change_does_not_inherit_retired_miss() {
         .unwrap();
     assert_eq!(got.data, corpus.data);
     assert_eq!(new_server.body_commands(), 1);
+}
+
+#[tokio::test]
+async fn client_replace_propagates_io_runtime_to_new_providers() {
+    let corpus = Corpus::generate(1025, 1, 16 * 1024);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let io = Arc::new(
+        infinidysk_nntp::IoRuntime::new(infinidysk_nntp::IoRuntimeConfig::fixed(1))
+            .expect("io runtime"),
+    );
+    let client = Client::with_io_runtime([], Some(Arc::clone(&io)));
+    assert_eq!(io.stats().shard_connections, vec![0]);
+
+    client.replace([provider(server.addr().port(), 0, None, &Downloads::new(2))]);
+    let got = tokio::time::timeout(
+        Duration::from_secs(5),
+        body(&client, &corpus.articles[0].message_id),
+    )
+    .await
+    .expect("replaced provider body timed out")
+    .unwrap();
+    assert_eq!(got.data, corpus.data);
+    assert_eq!(io.stats().shard_connections, vec![1]);
+
+    client.close(Duration::from_secs(5)).await;
+    assert_eq!(io.stats().shard_connections, vec![0]);
+    io.shutdown();
+}
+
+#[tokio::test]
+async fn seeded_concurrent_cancellations_return_permits_and_shard_slots() {
+    use infinidysk_nntp::{IoRuntime, IoRuntimeConfig};
+
+    let corpus = Corpus::generate(1025, 16, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(2);
+    let io = Arc::new(IoRuntime::new(IoRuntimeConfig::fixed(2)).unwrap());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        // Use seed-1025 corpus bytes to vary which article is cancelled and how
+        // far its reply has progressed. The other request must remain readable.
+        for &sample in &corpus.data[..12] {
+            // A slow dial can pipeline the live request behind the held reply.
+            // Start each case with two idle sockets, even after a mid-body drop.
+            let client = Arc::new(Client::with_io_runtime(
+                [provider(server.addr().port(), 0, None, &downloads)],
+                Some(Arc::clone(&io)),
+            ));
+            client.prewarm(2).await;
+            assert_eq!(io.stats().shard_connections, [1, 1]);
+
+            let index = usize::from(sample) % corpus.articles.len();
+            let other = (index + 1) % corpus.articles.len();
+            let id = &corpus.articles[index].message_id;
+            let (arrived, release) = match sample % 3 {
+                0 => server.hold_article(id),
+                1 => server.hold_trailer(id),
+                _ => server.drop_midway(id),
+            };
+            let (ready, resume) = server.hold_article(&corpus.articles[other].message_id);
+            let fetch = |i: usize| {
+                let client = Arc::clone(&client);
+                let id = corpus.articles[i].message_id.clone();
+                tokio::spawn(async move { body(&client, &id).await })
+            };
+            let cancelled = fetch(index);
+            arrived.await.unwrap();
+            let live = fetch(other);
+            ready.await.unwrap();
+            assert_eq!(downloads.available_permits(), 0);
+            cancelled.abort();
+            assert!(cancelled.await.unwrap_err().is_cancelled());
+            let _ = release.send(());
+            resume.send(()).unwrap();
+            let got = live.await.unwrap().unwrap();
+            assert_eq!(
+                got.data,
+                corpus.data[other * ARTICLE_SIZE..(other + 1) * ARTICLE_SIZE]
+            );
+            client.close(Duration::from_secs(5)).await;
+            assert_eq!(downloads.available_permits(), downloads.total_permits());
+            assert_eq!(io.stats().shard_connections, [0, 0]);
+        }
+    })
+    .await
+    .expect("cancelled requests must not block the pool");
+    io.shutdown();
 }

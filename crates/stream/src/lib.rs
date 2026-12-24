@@ -36,12 +36,28 @@ pub use early::ReadAheadHedge;
 use early::{Completed, Early, FetchTask};
 pub use gaps::Gaps;
 
-/// Least segments fetched ahead right after opening or a far seek. Until the first one is
-/// read the window is one per connection, so a probe read stays cheap; then it opens fully.
+/// Least segments fetched ahead for large-segment initial sizing.
 const MIN_INITIAL_AHEAD: usize = 8;
-/// Cap on initial segment bytes queued before sequential reading ramps up.
+/// Opening read-ahead byte floor for `< RAMP_SEGMENT_BYTES` segments on open-ended reads.
+/// Covers a 2 s playback startup buffer at 25 Mbps (6.25 MB) plus worst-case intra-segment
+/// start alignment in a single wave, while keeping cold probes and short seeks well below
+/// full steady-state prefetch.
+const SMALL_INITIAL_AHEAD_BYTES: u64 = 8_000_000;
+/// Progressive ramp multiplier (`5 / 2 = 2.5x` delivered bytes) for open-ended reads:
+/// reaches 20 MB at 8 MB delivered and full 60 MB at 24 MB delivered.
+const RAMP_NUM: u64 = 5;
+const RAMP_DEN: u64 = 2;
+/// Cached opening reads stay lazy (ahead = 1, no prewarm) until the caller actually reads
+/// past this many bytes, keeping warm header/open probes at zero provider traffic.
+const LAZY_CACHE_BYTES: u64 = 2_000_000;
+/// Open-ended read-ahead caps per-connection pipeline depth while delivered bytes are
+/// below this threshold, then restores full `pipeline_depth` for steady-state throughput.
+const PIPELINE_RAMP_BYTES: u64 = 12_000_000;
+/// Cap on initial segment bytes queued for `>= RAMP_SEGMENT_BYTES` articles before
+/// sequential reading ramps up.
 const INITIAL_AHEAD_BYTES: u64 = 16 * 1024 * 1024;
-/// Segments at least this large ramp the window up per segment read.
+/// Segments at least this large open with [`INITIAL_AHEAD_BYTES`] instead of
+/// [`SMALL_INITIAL_AHEAD_BYTES`].
 const RAMP_SEGMENT_BYTES: u64 = 1024 * 1024;
 /// Reads shorter than this (to end of file) do not prewarm connections.
 const MIN_PREWARM_BYTES: u64 = 8 * 1024 * 1024;
@@ -398,6 +414,8 @@ struct Fetch {
     expect: Arc<Mutex<Option<Expect>>>,
     /// The reader has needed this fetch as its head.
     waited: bool,
+    /// This segment already used its one retry after a final-article transfer timeout.
+    timeout_retried: bool,
     /// Bytes of a fetch the reader was already waiting on when it started, served
     /// before the whole article is in.
     partial: Option<Partial>,
@@ -508,6 +526,21 @@ enum ArticleDelivery {
     Whole,
 }
 
+/// Progression of the current read-ahead window since the last out-of-window reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowState {
+    /// Fresh window not yet prewarmed or scheduled.
+    Fresh,
+    /// Serving a memory-cached prefix below [`LAZY_CACHE_BYTES`] with `ahead = 1`
+    /// and no connection prewarm yet.
+    LazyCache,
+    /// Active prefetch window (prewarmed) still below [`PIPELINE_RAMP_BYTES`], so
+    /// open-ended read-ahead caps per-connection pipeline depth.
+    Ramping,
+    /// Steady-state window past [`PIPELINE_RAMP_BYTES`] with full `pipeline_depth`.
+    Steady,
+}
+
 /// [`AsyncRead`] + [`AsyncSeek`] over a [`Layout`]. Keeps up to `prefetch` segments in
 /// flight ahead of the read position; a seek inside that window keeps them.
 pub struct SegmentReader {
@@ -534,10 +567,12 @@ pub struct SegmentReader {
     pending: VecDeque<Fetch>,
     head: usize,
     next: usize,
-    /// Segments read or skipped since the window last reset.
-    consumed: usize,
-    /// Read-ahead before the first segment since a reset is read.
+    /// Bytes delivered to the caller since the window last reset on an out-of-window seek.
+    consumed_bytes: u64,
+    /// Opening read-ahead segment cap for `>= RAMP_SEGMENT_BYTES` segments.
     initial: usize,
+    /// Lifecycle state of the current read-ahead window (lazy cache -> ramping -> steady).
+    window: WindowState,
     /// Demand of the opening window head; initial read-ahead waits briefly for it to
     /// claim a connection before racing it for connections.
     head_gate: Option<Demand>,
@@ -600,8 +635,9 @@ impl SegmentReader {
             // Outside any window, so the first read starts one like a far seek.
             head: usize::MAX,
             next: usize::MAX,
-            consumed: 0,
+            consumed_bytes: 0,
             initial,
+            window: WindowState::Fresh,
             head_gate: None,
             continuing: None,
             current: None,
@@ -677,7 +713,14 @@ impl SegmentReader {
     /// Limits read-ahead to bytes before `end`, where the caller's range stops. Reads
     /// past it still work, one segment at a time.
     pub fn set_end(&mut self, end: u64) {
-        self.bounded = end < self.layout.len();
+        self.set_end_bounded(end, end < self.layout.len());
+    }
+
+    /// Like [`Self::set_end`], taking whether the caller's logical range stopped before EOF
+    /// so archive wrappers whose inner layout includes trailing headers or other members
+    /// keep open-ended progressive ramp and lazy cache behavior.
+    pub fn set_end_bounded(&mut self, end: u64, bounded: bool) {
+        self.bounded = bounded;
         self.end = match end.min(self.layout.len()) {
             0 => 0,
             end => self.layout.locate(end - 1) + 1,
@@ -809,6 +852,27 @@ impl SegmentReader {
         }
     }
 
+    /// Side-effect-free check for whether `index` is currently a memory cache hit eligible
+    /// for lazy prefetch deferral (open-ended, non-strict reads below [`LAZY_CACHE_BYTES`]).
+    fn peek_memory_hit(&self, index: usize) -> bool {
+        if self.bounded || self.strict || self.consumed_bytes >= LAZY_CACHE_BYTES {
+            return false;
+        }
+        let Some(cache) = &self.cache else {
+            return false;
+        };
+        let Some(segment) = self.layout.segments.get(index) else {
+            return false;
+        };
+        if segment.message_id.is_empty() {
+            return false;
+        }
+        let expect = segment
+            .expect
+            .filter(|_| segment.trusted || self.gaps.as_deref().is_none_or(|g| g.validates(index)));
+        cache.has_memory_hit(&segment.message_id, expect)
+    }
+
     /// Drops fetches before `index`, or all of them when `index` is outside the window.
     fn align(&mut self, index: usize) {
         if self.early_target().is_some_and(|target| target < index) {
@@ -816,14 +880,16 @@ impl SegmentReader {
         }
         if index < self.head || index > self.next {
             self.abort_all();
-            (self.head, self.next, self.consumed) = (index, index, 0);
+            (self.head, self.next, self.consumed_bytes) = (index, index, 0);
             self.note(Event::Window {
                 segment: segment_id(index),
             });
-            self.start_prewarm(index);
-        } else if index > self.head {
-            // Includes segments streamed out before their fetch finished.
-            self.consumed = self.consumed.saturating_add(index - self.head);
+            if self.peek_memory_hit(index) {
+                self.window = WindowState::Fresh;
+            } else {
+                self.window = WindowState::Ramping;
+                self.start_prewarm(index);
+            }
         }
         while self.head < index {
             if let Some(fetch) = self.pending.pop_front() {
@@ -905,36 +971,56 @@ impl SegmentReader {
             return;
         }
         let client = Arc::clone(&self.client);
-        tokio::spawn(async move { client.prewarm(target).await });
+        infinidysk_nntp::spawn_named("prewarm", async move { client.prewarm(target).await });
     }
 
-    /// Segments to keep in flight ahead of the reader. Large articles grow the window by
-    /// the opening size per segment read, so an open does not queue the whole prefetch.
+    /// Segments to keep in flight ahead of the reader. Open-ended reads ramp smoothly with
+    /// delivered bytes (`2.5x`) from a segment-size-appropriate floor so short seeks stay
+    /// bounded while sequential playback reaches full `prefetch` by 24 MB delivered.
     fn ahead(&self) -> usize {
         if self.bounded {
             return self.prefetch;
         }
         let step = self.layout.segments.first().map_or(1, |s| s.size.max(1));
+        let ramped = self.consumed_bytes.saturating_mul(RAMP_NUM) / RAMP_DEN;
         if step >= RAMP_SEGMENT_BYTES {
-            let base = usize::try_from((INITIAL_AHEAD_BYTES / step).max(4))
+            let floor = usize::try_from((INITIAL_AHEAD_BYTES / step).max(4))
                 .unwrap_or(usize::MAX)
                 .min(self.initial);
-            return base
-                .saturating_add(self.consumed.saturating_mul(base))
-                .min(self.prefetch);
+            let ramped_segments = usize::try_from(ramped.div_ceil(step)).unwrap_or(usize::MAX);
+            return floor.max(ramped_segments).min(self.prefetch);
         }
-        if self.consumed > 0 {
-            self.prefetch
-        } else {
-            self.initial
-        }
+        let target_bytes = SMALL_INITIAL_AHEAD_BYTES.max(ramped);
+        usize::try_from(target_bytes.div_ceil(step))
+            .unwrap_or(usize::MAX)
+            .clamp(1, self.prefetch)
     }
 
     fn schedule(&mut self, read_index: usize) {
         if self.runtime.is_none() {
             self.runtime = Handle::try_current().ok();
         }
-        let ahead = self.ahead();
+        let lazy = (self.pending.is_empty()
+            && self.head == read_index
+            && self.peek_memory_hit(read_index))
+            || (self.window == WindowState::LazyCache
+                && self.head == read_index
+                && self.pending.len() == 1
+                && self.consumed_bytes < LAZY_CACHE_BYTES);
+        let ahead = if lazy {
+            self.window = WindowState::LazyCache;
+            1
+        } else {
+            if matches!(self.window, WindowState::Fresh | WindowState::LazyCache) {
+                self.window = if self.consumed_bytes >= PIPELINE_RAMP_BYTES {
+                    WindowState::Steady
+                } else {
+                    WindowState::Ramping
+                };
+                self.start_prewarm(read_index);
+            }
+            self.ahead()
+        };
         // The segment being read is always fetched, even past the range end.
         let end = self.end.max(read_index + 1).min(self.layout.segments.len());
         while self.next < end && self.next - self.head < ahead {
@@ -947,19 +1033,43 @@ impl SegmentReader {
                 self.strict,
             );
             let is_head = index == read_index;
+            let ramping = !self.bounded && !is_head && self.window == WindowState::Ramping;
+            // What tokio-console calls the task: the segment a read waits for now, one ahead
+            // of it, or a segment of a strict read, which checks data instead of playing it.
+            let name = if strict {
+                "analysis-fetch"
+            } else if is_head {
+                "playback-fetch"
+            } else {
+                "prefetch"
+            };
             let (mode, demand, blocker) = if strict {
                 (Mode::Strict, None, None)
             } else if is_head {
                 let demand = Demand::read_ahead();
                 let blocker = demand.block();
-                (Mode::Stream(demand.clone()), Some(demand), Some(blocker))
+                (
+                    Mode::Stream {
+                        demand: demand.clone(),
+                        ramping: false,
+                    },
+                    Some(demand),
+                    Some(blocker),
+                )
             } else {
                 let demand = Demand::read_ahead();
-                (Mode::Stream(demand.clone()), Some(demand), None)
+                (
+                    Mode::Stream {
+                        demand: demand.clone(),
+                        ramping,
+                    },
+                    Some(demand),
+                    None,
+                )
             };
-            if self.consumed == 0 && is_head {
+            if self.pending.is_empty() && is_head {
                 self.head_gate.clone_from(&demand);
-            } else if self.consumed > 0 {
+            } else if self.consumed_bytes > 0 {
                 self.head_gate = None;
             }
             if !strict
@@ -980,7 +1090,7 @@ impl SegmentReader {
                 self.pending.push_back(Fetch {
                     gap_epoch: hole.gap_epoch,
                     checked: false,
-                    task: FetchTask::Running(tokio::spawn(async move {
+                    task: FetchTask::Running(infinidysk_nntp::spawn_named(name, async move {
                         let started = Instant::now();
                         let (data, filled, from_provider) = fetch(
                             &client,
@@ -1002,6 +1112,7 @@ impl SegmentReader {
                     started: Instant::now(),
                     expect,
                     waited: false,
+                    timeout_retried: false,
                     partial: None,
                     urgent: None,
                     demand,
@@ -1040,14 +1151,14 @@ impl SegmentReader {
                 expect: ExpectPolicy::Head(Arc::clone(&expect)),
                 ..hole
             };
-            let gate = (self.consumed == 0 && !is_head)
+            let gate = (self.head == read_index && !is_head)
                 .then(|| self.head_gate.clone())
                 .flatten();
             let release_gate = ReleaseGate(is_head.then(|| demand.clone()).flatten());
             self.pending.push_back(Fetch {
                 gap_epoch: hole.gap_epoch,
                 checked: false,
-                task: FetchTask::Running(tokio::spawn(async move {
+                task: FetchTask::Running(infinidysk_nntp::spawn_named(name, async move {
                     let _release_gate = release_gate;
                     if let Some(gate) = gate {
                         let _ =
@@ -1092,6 +1203,7 @@ impl SegmentReader {
                 started: Instant::now(),
                 expect,
                 waited: false,
+                timeout_retried: false,
                 partial,
                 urgent,
                 demand,
@@ -1176,19 +1288,23 @@ impl SegmentReader {
 
     /// Partial-body progress channel for a fetch, or `(None, None)` when this reader
     /// serves only whole verified articles. On a retry after bytes were already served,
-    /// streaming stops and the prior partial state stays for the divergence check.
+    /// streaming stops and the prior partial state stays for the divergence check, also
+    /// when the reader switched to whole articles after serving them.
     fn partial_fetch(
         &self,
         armed: bool,
         previous: Option<Partial>,
     ) -> (Option<Progress>, Option<Partial>) {
-        if self.strict || self.delivery == ArticleDelivery::Whole {
+        if self.strict {
             return (None, None);
         }
         if let Some(mut old) = previous.filter(|p| !p.served.is_empty()) {
             // Compare the replacement with every byte already delivered before serving more.
             old.stopped = true;
             return (None, Some(old));
+        }
+        if self.delivery == ArticleDelivery::Whole {
+            return (None, None);
         }
         let wanted = Arc::new(AtomicBool::new(armed));
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1205,6 +1321,7 @@ impl SegmentReader {
         cx: &mut Context<'_>,
         index: usize,
         previous: Option<Partial>,
+        timeout_retried: bool,
     ) -> Poll<io::Result<()>> {
         self.head = index;
         let gap_epoch = self.gap_epoch();
@@ -1223,7 +1340,7 @@ impl SegmentReader {
         };
         let demand = Demand::read_ahead();
         let blocker = demand.block();
-        let task = tokio::spawn({
+        let task = infinidysk_nntp::spawn_named("playback-fetch", {
             let demand = demand.clone();
             async move {
                 probe.step(Step::Bypassed);
@@ -1239,7 +1356,10 @@ impl SegmentReader {
                     Some(&probe),
                     progress,
                     &hole,
-                    Mode::Stream(demand),
+                    Mode::Stream {
+                        demand,
+                        ramping: false,
+                    },
                 )
                 .await?;
                 Ok(Completed::primary(
@@ -1262,6 +1382,7 @@ impl SegmentReader {
             started: Instant::now(),
             expect,
             waited: true,
+            timeout_retried,
             partial,
             urgent: None,
             demand: Some(demand),
@@ -1273,7 +1394,8 @@ impl SegmentReader {
     }
 
     /// Polls the head or its hedge. The caller removes the head once either wins.
-    fn poll_head(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Fetched>> {
+    /// Returns the fetched segment together with whether it came from a provider transfer.
+    fn poll_head(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<(Fetched, bool)>> {
         if self.early_target() == Some(self.head) {
             self.reap_early(Some(cx));
         }
@@ -1321,7 +1443,7 @@ impl SegmentReader {
                     self.note(Event::HedgeWon {
                         segment: segment_id(self.head),
                     });
-                    return Poll::Ready(Ok((data, None, filled)));
+                    return Poll::Ready(Ok(((data, None, filled), true)));
                 }
                 // A failed hedge leaves the head fetch to finish on its own (or lets the
                 // check below settle a head that already failed).
@@ -1344,7 +1466,7 @@ impl SegmentReader {
             self.hedge_after = None;
             let settled = self.settle(head_err, gap_epoch);
             self.clear_head();
-            return Poll::Ready(settled);
+            return Poll::Ready(settled.map(|fetched| (fetched, true)));
         }
 
         let head_failed = self
@@ -1362,7 +1484,11 @@ impl SegmentReader {
                 .poll(cx)
         {
             match result {
-                Ok(Completed { fetched, provider }) => {
+                Ok(Completed {
+                    fetched,
+                    from_provider,
+                    provider,
+                }) => {
                     if racing {
                         self.cancel_early();
                     }
@@ -1371,7 +1497,7 @@ impl SegmentReader {
                     if let Some((_, took)) = provider {
                         self.record_latency(took);
                     }
-                    return Poll::Ready(Ok(fetched));
+                    return Poll::Ready(Ok((fetched, from_provider)));
                 }
                 Err(error) => {
                     if self.hedge.is_some() || racing {
@@ -1392,7 +1518,7 @@ impl SegmentReader {
                     self.drop_hedge();
                     let settled = self.settle(error, gap_epoch);
                     self.clear_head();
-                    return Poll::Ready(settled);
+                    return Poll::Ready(settled.map(|fetched| (fetched, true)));
                 }
             }
         }
@@ -1486,7 +1612,7 @@ impl SegmentReader {
                 segment: segment_id(index),
             });
             let probe = self.probe(index, None, true);
-            self.hedge = Some(tokio::spawn(async move {
+            self.hedge = Some(infinidysk_nntp::spawn_named("hedge-fetch", async move {
                 let source = Source::Hedge {
                     cache: cache.as_ref(),
                     hint,
@@ -1498,7 +1624,10 @@ impl SegmentReader {
                     Some(&probe),
                     None,
                     &hole,
-                    Mode::Stream(Demand::blocking()),
+                    Mode::Stream {
+                        demand: Demand::blocking(),
+                        ramping: false,
+                    },
                 )
                 .await
             }));
@@ -1572,23 +1701,41 @@ impl SegmentReader {
             return Poll::Pending;
         };
         let Fetch {
-            gap_epoch, partial, ..
+            gap_epoch,
+            partial,
+            wait,
+            timeout_retried,
+            ..
         } = self
             .pending
             .pop_front()
             .expect("poll_head completed the queued head");
         self.head += 1;
-        // Retry failed read-ahead once on demand, or a stale provider failure
-        // after a pin made a new local copy available to a waiting reader.
         if let Err(error) = &result
             && !self.strict
-            && (retry_on_demand || self.gap_epoch() != gap_epoch)
             && is_transient(error)
         {
-            return self.refetch_head(cx, index, partial);
+            // No later completion can expose a trickle at the range end. Retry a
+            // transfer timeout once, even if a seek has yet to reach its first byte.
+            // refetch_head keeps any served ranges for the divergence check.
+            let tail_timeout = self.head == self.end
+                && matches!(provider_error(error), Some(Error::Timeout))
+                && wait.is_some_and(|w| w.transfer_timed_out());
+            // A replacement's second transfer timeout reaches the caller, even after a
+            // pin. Only the timeout retry counts toward that limit, so an earlier demand
+            // retry (after `Closed`) still leaves it for the replacement.
+            let retry = if tail_timeout {
+                !timeout_retried || retry_on_demand
+            } else {
+                // Also retry failed read-ahead on demand or a stale failure after a pin.
+                retry_on_demand || self.gap_epoch() != gap_epoch
+            };
+            if retry {
+                return self.refetch_head(cx, index, partial, timeout_retried || tail_timeout);
+            }
         }
         // A failed segment is fetched again by the next read at this position.
-        let data = result?;
+        let (data, from_provider) = result?;
         if let Some(gaps) = self.gaps.as_ref().filter(|_| !self.strict) {
             if data.2 {
                 let layout = &self.layout;
@@ -1604,7 +1751,9 @@ impl SegmentReader {
                 };
                 match gaps.filled(gap_epoch, index, sizes, may_repair) {
                     Ok(true) => (),
-                    Ok(false) => return self.refetch_head(cx, index, partial),
+                    Ok(false) => {
+                        return self.refetch_head(cx, index, partial, timeout_retried);
+                    }
                     Err(error) => {
                         if let Some(suppressed) = gaps.log() {
                             tracing::warn!(reason = %error, suppressed, "stopping a read over too much damage");
@@ -1624,7 +1773,7 @@ impl SegmentReader {
             self.note(Event::Stall { segment, ns });
         }
         self.note(Event::Served { segment });
-        self.consumed = self.consumed.saturating_add(1);
+        self.head_gate = None;
         let diverged = diverged(partial.as_ref(), &data);
         let segment = Buffered {
             index,
@@ -1633,7 +1782,17 @@ impl SegmentReader {
         };
         self.current = Some((segment, data.1));
         self.continuing = Some(index);
-        self.schedule(index);
+        let stay_lazy = self.window == WindowState::LazyCache
+            && !from_provider
+            && !data.2
+            && self.pending.is_empty()
+            && self.consumed_bytes < LAZY_CACHE_BYTES;
+        if !stay_lazy {
+            if self.window == WindowState::LazyCache {
+                self.window = WindowState::Fresh;
+            }
+            self.schedule(index);
+        }
         if diverged {
             tracing::warn!(
                 segment = index,
@@ -1692,6 +1851,35 @@ impl SegmentReader {
         }
     }
 
+    /// Advances position and delivered-byte progress after handing `n` bytes to the caller,
+    /// waking lazy cache deferral or advancing the progressive read-ahead window when due.
+    fn record_delivered(&mut self, index: usize, n: usize) {
+        self.pos += n as u64;
+        self.consumed_bytes = self.consumed_bytes.saturating_add(n as u64);
+        if self.window != WindowState::Steady && self.consumed_bytes >= PIPELINE_RAMP_BYTES {
+            if matches!(self.window, WindowState::Fresh | WindowState::LazyCache) {
+                self.start_prewarm(index);
+            }
+            self.window = WindowState::Steady;
+            for fetch in &self.pending {
+                if let Some(demand) = &fetch.demand {
+                    demand.unramp();
+                }
+            }
+        } else if self.window == WindowState::LazyCache && self.consumed_bytes >= LAZY_CACHE_BYTES {
+            self.window = WindowState::Ramping;
+            self.start_prewarm(index);
+        }
+        if matches!(self.window, WindowState::Ramping | WindowState::Steady)
+            && self.head <= self.next
+            && self.next < self.end
+            && self.next - self.head < self.ahead()
+        {
+            self.schedule(index);
+        }
+        self.after_read(index);
+    }
+
     /// Like [`AsyncRead::poll_read`], but copies at most `max` bytes into `buf` without
     /// requiring the caller to shrink or zero-initialize `buf`.
     pub fn poll_read_capped(
@@ -1710,9 +1898,10 @@ impl SegmentReader {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
             Poll::Pending => {
-                if self.read_partial(cx, index, buf, cap) {
+                let n = self.read_partial(cx, index, buf, cap);
+                if n > 0 {
                     self.end_partial_stall(index);
-                    self.after_read(index);
+                    self.record_delivered(index, n);
                     return Poll::Ready(Ok(()));
                 }
                 self.record_stall(index);
@@ -1724,8 +1913,7 @@ impl SegmentReader {
             .expect("offset lies within a segment held in memory");
         let n = cap.min(data.len() - offset);
         buf.put_slice(&data[offset..offset + n]);
-        self.pos += n as u64;
-        self.after_read(index);
+        self.record_delivered(index, n);
         Poll::Ready(Ok(()))
     }
 
@@ -1746,8 +1934,9 @@ impl SegmentReader {
             Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
             Poll::Pending => {
                 if let Some(chunk) = self.read_partial_chunk(cx, index, max) {
+                    let n = chunk.len();
                     self.end_partial_stall(index);
-                    self.after_read(index);
+                    self.record_delivered(index, n);
                     return Poll::Ready(Ok(Some(chunk)));
                 }
                 self.record_stall(index);
@@ -1759,12 +1948,11 @@ impl SegmentReader {
             .expect("offset lies within a segment held in memory");
         let n = max.min(data.len() - offset);
         let slice = data.slice(offset..offset + n);
-        self.pos += n as u64;
-        self.after_read(index);
+        self.record_delivered(index, n);
         Poll::Ready(Ok(Some(slice)))
     }
 
-    /// Serves the head segment's bytes already received; `false` when none are new.
+    /// Serves the head segment's bytes already received; `0` when none are new.
     /// Streamed bytes are served before the article's CRC is checked; a copy that fails
     /// later stops the stream, and the whole body must start with what was served.
     /// Callers with a persistent page cache (such as FUSE) disable this via
@@ -1775,9 +1963,9 @@ impl SegmentReader {
         index: usize,
         buf: &mut ReadBuf<'_>,
         cap: usize,
-    ) -> bool {
+    ) -> usize {
         let Some(partial) = self.pending.front_mut().and_then(|f| f.partial.as_mut()) else {
-            return false;
+            return 0;
         };
         let received = partial.poll(cx);
         let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
@@ -1787,7 +1975,7 @@ impl SegmentReader {
         // segment whose copy may still fail and be replaced.
         let available = received.min(size.saturating_sub(1));
         let Some(body) = partial.body.as_ref().filter(|_| available > offset) else {
-            return false;
+            return 0;
         };
         let n = cap.min(available - offset);
         // Published bytes only grow, so the range polled above is still there.
@@ -1797,11 +1985,10 @@ impl SegmentReader {
                 .is_some()
         });
         if !copied {
-            return false;
+            return 0;
         }
         partial.serve(offset..offset + n, self.trace.as_deref(), index);
-        self.pos += n as u64;
-        true
+        n
     }
 
     fn read_partial_chunk(
@@ -1820,7 +2007,6 @@ impl SegmentReader {
         let n = cap.min(available - offset);
         let chunk = body.with(|data| data.get(offset..offset + n).map(Bytes::copy_from_slice))?;
         partial.serve(offset..offset + n, self.trace.as_deref(), index);
-        self.pos += n as u64;
         Some(chunk)
     }
 }
@@ -1971,7 +2157,7 @@ struct Hole {
 
 /// Playback stream fetch (with its permit [`Demand`]) or strict analysis read.
 enum Mode {
-    Stream(Demand),
+    Stream { demand: Demand, ramping: bool },
     Strict,
 }
 
@@ -1991,7 +2177,7 @@ async fn fetch(
     let strict = matches!(mode, Mode::Strict);
     let priority = match mode {
         Mode::Strict => Priority::Background(Workload::Health),
-        Mode::Stream(demand) => Priority::Stream(demand),
+        Mode::Stream { demand, ramping } => Priority::Stream { demand, ramping },
     };
     if let Some(access) = &hole.access {
         access(&segment.message_id).await?;
@@ -2592,7 +2778,6 @@ mod tests {
                 })
                 .collect(),
         ));
-        // Each of quick_cache's 4 shards gets weight_capacity / 4, so 8 * SIZE easily fits SIZE.
         let cache = Arc::new(Cache::new(true, (8 * SIZE) as u64));
         let budget = Budget::new(4 * SIZE);
 
@@ -3057,5 +3242,29 @@ mod tests {
         drop(reader);
         assert_eq!(rx.try_recv(), Ok((0, Fault::Missing)));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_switching_to_whole_articles_keeps_served_ranges() {
+        let layout = Arc::new(Layout::new(vec![Segment {
+            message_id: "whole@test".into(),
+            size: 3,
+            expect: None,
+            trusted: true,
+        }]));
+        let reader = SegmentReader::new(Arc::new(Client::new([])), layout, 1).with_whole_articles();
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut served = Partial::new(rx, Arc::new(AtomicBool::new(false)));
+        served.served.push(0..2);
+        let (progress, partial) = reader.partial_fetch(true, Some(served));
+        assert!(progress.is_none(), "whole articles stream nothing new");
+        let partial = partial.expect("served ranges stay for the divergence check");
+        assert!(partial.stopped);
+        assert_eq!(partial.served.len(), 1);
+        assert_eq!(partial.served[0], 0..2);
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let unserved = Partial::new(rx, Arc::new(AtomicBool::new(false)));
+        let (progress, partial) = reader.partial_fetch(true, Some(unserved));
+        assert!(progress.is_none() && partial.is_none());
     }
 }

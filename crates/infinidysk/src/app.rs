@@ -19,8 +19,8 @@ use infinidysk_health::{
     Arr, Health, Profile, Settings as HealthSettings, UnownedAction, Unverified,
 };
 use infinidysk_nntp::{
-    Articles, Bandwidth, Client, Credentials, Endpoint, Pool, PoolConfig, Provider, ProviderRoute,
-    Proxy, TlsMode, Workload,
+    Articles, Bandwidth, Client, Credentials, Endpoint, IoRuntime, IoRuntimeConfig, Pool,
+    PoolConfig, PrimaryHooks, Provider, ProviderRoute, Proxy, TlsMode, Workload, spawn_named,
 };
 use infinidysk_queue::Queue;
 use infinidysk_queue::import::{self, Output, Verifier};
@@ -377,7 +377,8 @@ pub struct DatabaseUnreachable(String);
 ///
 /// 1. `open`: the database, with a pending restore, the switch to PostgreSQL and the
 ///    import of a C# install. It can end `serve` before anything else starts.
-/// 2. `load_settings`.
+/// 2. `load_settings`, then the repair jobs a crash interrupted are settled, also when
+///    repairs are off.
 /// 3. `start_providers`: provider usage and its task, the NNTP client, the saved repair
 ///    articles, the task that keeps idle connections warm.
 /// 4. The database statistics task.
@@ -444,6 +445,22 @@ pub async fn serve_with(
     cancel: CancellationToken,
     ready: impl FnOnce() + Send,
 ) -> anyhow::Result<Exit> {
+    Box::pin(serve_with_primary(
+        listener, boot, vars, cancel, ready, None,
+    ))
+    .await
+}
+
+/// [`serve_with`], attaching `primary` so the process's single-threaded Tokio runtime acts
+/// as shard 0 of [`IoRuntime`] and spills overflow NNTP shards only under saturation.
+pub async fn serve_with_primary(
+    listener: TcpListener,
+    boot: &Boot,
+    vars: impl IntoIterator<Item = (String, String)>,
+    cancel: CancellationToken,
+    ready: impl FnOnce() + Send,
+    primary: Option<PrimaryHooks>,
+) -> anyhow::Result<Exit> {
     #[cfg(debug_assertions)]
     crate::update::hooks::start().await?;
     let vars: Vec<(String, String)> = vars.into_iter().collect();
@@ -464,6 +481,10 @@ pub async fn serve_with(
         .await
         .context("recording the running version")?;
     let (store, settings, tuning) = load_settings(&db, &overrides, &default_cache_dir).await?;
+    // Before any task can read or claim these jobs, also when repairs are off.
+    db.resume_par2(infinidysk_db::now_ms())
+        .await
+        .context("settling interrupted repair jobs")?;
 
     let Providers {
         quotas,
@@ -473,7 +494,7 @@ pub async fn serve_with(
         client,
         repairs,
         warm_task,
-    } = start_providers(&db, &settings, boot, &cancel).await?;
+    } = start_providers(&db, &settings, boot, &cancel, primary.as_ref()).await?;
     let optimize_task = spawn_optimize(db.clone(), cancel.clone());
     let now = infinidysk_db::now_ms();
     // `cache_pins` skips expired rows and the pin monitor purges them later.
@@ -486,13 +507,8 @@ pub async fn serve_with(
     notifications.configure(&settings.notification_destinations);
     let queue_events = Arc::clone(&notifications);
     let queue = Arc::new(
-        Queue::new(db.clone(), Arc::clone(&client)).with_import_observer(move |job, status| {
-            let event = match status {
-                infinidysk_db::JobStatus::Failed => config::NotificationEvent::ImportFailed,
-                infinidysk_db::JobStatus::Completed => config::NotificationEvent::ImportCompleted,
-            };
-            queue_events.emit(event, job.0);
-        }),
+        Queue::new(db.clone(), Arc::clone(&client))
+            .with_import_observer(move |job| queue_events.emit_import(job)),
     );
     queue.restore().await.context("loading the queue pause")?;
     queue.set_concurrency(settings.queue.concurrency.into());
@@ -522,6 +538,10 @@ pub async fn serve_with(
         &settings,
     ));
     queue.set_handoff(Arc::clone(&handoff) as _);
+    queue.set_metadata_sink({
+        let vfs = Arc::clone(&vfs);
+        move |id, epoch, meta| vfs.cache_import(id, epoch, meta)
+    });
     client.set_check_streaming({
         let sessions = Arc::clone(vfs.sessions());
         move || sessions.has_open()
@@ -541,6 +561,7 @@ pub async fn serve_with(
     );
     let categories = Arc::clone(&discovery);
     let health_events = Arc::clone(&notifications);
+    let health_queue = Arc::clone(&queue);
     let health = Health::new(db.clone(), Arc::clone(&client), arr_rx, health_rx)
         .context("setting up health checks")?
         .with_action_observer(move |item, actionable| {
@@ -549,20 +570,19 @@ pub async fn serve_with(
             } else {
                 config::NotificationEvent::HealthRecovered
             };
-            health_events.emit(event, item.0);
+            health_events.emit_file(event, item.id.0, health_queue.file_report_name(item));
         })
         .with_category_owner(move |arr, folder| categories.owns_folder(arr, folder));
     let (health, busy) = gate_health(health, &queue, &vfs, analyzes, boot);
     let health_task = {
         let health = Arc::clone(&health);
-        tokio::spawn(async move { health.run().await })
+        spawn_named("health", async move { health.run().await })
     };
     // Playback damage, batched per file so a broken stretch costs one blob rewrite.
-    tokio::spawn(record_playback_damage(
-        fault_rx,
-        Arc::clone(&health),
-        db.clone(),
-    ));
+    spawn_named(
+        "playback-damage",
+        record_playback_damage(fault_rx, Arc::clone(&health), db.clone()),
+    );
     if !infinidysk_core::experiments().is_empty() {
         tracing::warn!(experiments = ?infinidysk_core::experiments(), "experiments on");
     }
@@ -605,13 +625,16 @@ pub async fn serve_with(
     let invalidator = Arc::new(infinidysk_mount::Invalidator::default());
     #[cfg(target_os = "linux")]
     let mount = fuse.then(|| {
-        tokio::spawn(infinidysk_mount::run(
-            Arc::clone(&vfs),
-            Arc::clone(&invalidator),
-            mount_config(&settings, &tuning, boot),
-            mount_tx,
-            cancel.clone(),
-        ))
+        spawn_named(
+            "mount",
+            infinidysk_mount::run(
+                Arc::clone(&vfs),
+                Arc::clone(&invalidator),
+                mount_config(&settings, &tuning, boot),
+                mount_tx,
+                cancel.clone(),
+            ),
+        )
     });
     let maintenance_live = Arc::new(crate::maintenance::Tracker::default());
     let healthcheck = Arc::new(crate::healthcheck::Healthcheck::new(
@@ -643,7 +666,7 @@ pub async fn serve_with(
     let metrics_task = {
         let metrics = Arc::clone(&metrics);
         let cancel = cancel.clone();
-        tokio::spawn(async move { metrics.run(cancel).await })
+        spawn_named("metrics", async move { metrics.run(cancel).await })
     };
 
     let (legacy_strm, legacy_strm_saver) = crate::upgrade::legacy_strm(&db).await.unzip();
@@ -686,13 +709,16 @@ pub async fn serve_with(
         handoff: Arc::clone(&handoff),
     };
     let auth = Auth::start(&db, &config, initial_admin).await?;
-    let cleanup_task = tokio::spawn(crate::cleanup::run(
-        db.clone(),
-        Arc::clone(&live.cleanup),
-        Arc::clone(&discovery),
-        arr_tx.subscribe(),
-        Arc::clone(&handoff),
-    ));
+    let cleanup_task = spawn_named(
+        "cleanup",
+        crate::cleanup::run(
+            db.clone(),
+            Arc::clone(&live.cleanup),
+            Arc::clone(&discovery),
+            arr_tx.subscribe(),
+            Arc::clone(&handoff),
+        ),
+    );
     let library = Arc::new(
         crate::library::Library::load(crate::library::Parts {
             path_source,
@@ -707,7 +733,7 @@ pub async fn serve_with(
         })
         .await,
     );
-    let library_task = tokio::spawn(Arc::clone(&library).run());
+    let library_task = spawn_named("library", Arc::clone(&library).run());
     let repair_task = if infinidysk_core::experiment("par2-repair") {
         let publisher = crate::repair::Publisher::new(Arc::clone(&repairs), Arc::clone(&vfs))?;
         #[cfg(target_os = "linux")]
@@ -716,12 +742,15 @@ pub async fn serve_with(
         } else {
             publisher
         };
-        Some(tokio::spawn(Arc::clone(&repairs).run(
-            Arc::clone(&client),
-            publisher,
-            Arc::clone(&health),
-            cancel.clone(),
-        )))
+        Some(spawn_named(
+            "repair",
+            Arc::clone(&repairs).run(
+                Arc::clone(&client),
+                publisher,
+                Arc::clone(&health),
+                cancel.clone(),
+            ),
+        ))
     } else {
         None
     };
@@ -743,7 +772,7 @@ pub async fn serve_with(
             cancel.clone(),
             crate::repair::bucket::trim::Room::STORE,
         );
-        tokio::spawn(async move {
+        spawn_named("repair-bucket", async move {
             tokio::join!(copies, trim);
         })
     });
@@ -782,17 +811,20 @@ pub async fn serve_with(
         backups: Arc::clone(&backups),
     })
     .await;
-    let maintenance_task = tokio::spawn(Arc::clone(&maintenance).run());
-    let discovery_task = tokio::spawn(crate::arr::run(
-        Arc::clone(&discovery),
-        arr_tx.subscribe(),
-        arr_tx.subscribe(),
-        remote,
-    ));
+    let maintenance_task = spawn_named("maintenance", Arc::clone(&maintenance).run());
+    let discovery_task = spawn_named(
+        "arr-discovery",
+        crate::arr::run(
+            Arc::clone(&discovery),
+            arr_tx.subscribe(),
+            arr_tx.subscribe(),
+            remote,
+        ),
+    );
     let update_task = {
         let updates = Arc::clone(&updates);
         let cancel = cancel.clone();
-        tokio::spawn(async move { updates.run(cancel).await })
+        spawn_named("updates", async move { updates.run(cancel).await })
     };
     let updater = Arc::new(crate::update::api::Updater::new(&boot.home, db.is_postgres()).await);
     let database = crate::database::Migrator::new(
@@ -835,7 +867,7 @@ pub async fn serve_with(
         restart: Arc::clone(&restart),
         api_docs: boot.api_docs,
     });
-    let pin_task = tokio::spawn(crate::pins::Pins::run(Arc::clone(&admin)));
+    let pin_task = spawn_named("pins", crate::pins::Pins::run(Arc::clone(&admin)));
     let webdav_stop = infinidysk_webdav::Shutdown::new();
     let app = routes(sab, healthcheck, admin, auth, dav, webdav_stop.clone()).await;
     // Before routing, so probe calls reach the SAB route.
@@ -1094,6 +1126,7 @@ async fn start_providers(
     settings: &Settings,
     boot: &Boot,
     cancel: &CancellationToken,
+    primary: Option<&PrimaryHooks>,
 ) -> anyhow::Result<Providers> {
     let quotas = Arc::new(
         Quotas::load(db.clone())
@@ -1104,17 +1137,33 @@ async fn start_providers(
     let quota_task = {
         let quotas = Arc::clone(&quotas);
         let cancel = cancel.clone();
-        tokio::spawn(async move { quotas.run(cancel).await })
+        spawn_named("quotas", async move { quotas.run(cancel).await })
     };
     let bandwidth = Arc::new(Bandwidth::new(download_limit(settings)));
     let proxy = provider_proxy(&settings.network.provider_proxy)
         .context("configuring the provider proxy")?;
-    let client = Arc::new(Client::new(providers(
-        &settings.providers,
-        &proxy,
-        &quotas,
-        &bandwidth,
-    )?));
+    let config = IoRuntimeConfig::default();
+    let (io_runtime, mode) = match primary {
+        Some(hooks) => (
+            IoRuntime::with_primary(hooks, tokio::runtime::Handle::current(), config)
+                .context("starting the co-located NNTP I/O runtime")?,
+            "primary-overflow",
+        ),
+        None => (
+            IoRuntime::new(config).context("starting the dedicated NNTP I/O runtime")?,
+            "dedicated-shards",
+        ),
+    };
+    info!(
+        mode,
+        min_shards = config.min_shards,
+        max_shards = config.max_shards,
+        "started NNTP I/O runtime"
+    );
+    let client = Arc::new(Client::with_io_runtime(
+        providers(&settings.providers, &proxy, &quotas, &bandwidth)?,
+        Some(Arc::new(io_runtime)),
+    ));
     let repairs = crate::repair::install(&client, db.clone(), boot.config_dir.join("repairs"));
     repairs
         .restore_embedded()
@@ -1123,7 +1172,7 @@ async fn start_providers(
     let warm_task = {
         let client = Arc::clone(&client);
         let cancel = cancel.clone();
-        tokio::spawn(async move {
+        spawn_named("provider-warm", async move {
             let mut tick = tokio::time::interval(IDLE_TIMEOUT / 2);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -1148,7 +1197,7 @@ async fn start_providers(
 /// Starts the task that refreshes stale query planner statistics every
 /// [`OPTIMIZE_EVERY`], the first time at once.
 fn spawn_optimize(db: Db, cancel: CancellationToken) -> JoinHandle<()> {
-    tokio::spawn(async move {
+    spawn_named("db-optimize", async move {
         let mut tick = tokio::time::interval(OPTIMIZE_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -1235,7 +1284,7 @@ fn start_worker(
         queue.enable_par2();
     }
     let queue = Arc::clone(queue);
-    tokio::spawn(async move { queue.run().await })
+    spawn_named("queue", async move { queue.run().await })
 }
 
 /// Makes health checks give way to imports and streams. Also returns that test, whether
@@ -1422,6 +1471,7 @@ async fn probe_path(mut req: Request) -> Request {
 fn set_rules(queue: &Queue, settings: &Settings) {
     queue.update_rules(|r| {
         r.check_percent = settings.health.import_check_percent;
+        r.verify_article_offsets = settings.queue.verify_article_offsets;
         r.blocklist.clone_from(&settings.queue.extra_blocklist);
     });
 }
@@ -1918,8 +1968,12 @@ mod tests {
             .expect("connect");
         let queue = Queue::new(db.clone(), Arc::new(Client::new([])));
 
-        for (health_percent, import_percent) in [(5, 100), (100, 5)] {
+        for (health_percent, import_percent, verify) in [(5, 100, false), (100, 5, true)] {
             let settings = Settings {
+                queue: config::Queue {
+                    verify_article_offsets: verify,
+                    ..config::Queue::default()
+                },
                 health: config::Health {
                     check_percent: health_percent,
                     import_check_percent: import_percent,
@@ -1930,6 +1984,7 @@ mod tests {
             set_rules(&queue, &settings);
             queue.update_rules(|rules| {
                 assert_eq!(rules.check_percent, import_percent);
+                assert_eq!(rules.verify_article_offsets, verify);
             });
             assert_eq!(
                 health_settings(&settings.health).sample_percent,

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use infinidysk_archive::crypt::{Derived, Kdf};
-use infinidysk_archive::{Format, rar};
+use infinidysk_archive::{Format, rar, sevenzip};
 use infinidysk_core::crypt::Crypt;
 use infinidysk_core::trace::{self, Causes, Probe, Trace};
 use infinidysk_core::{
@@ -84,7 +84,7 @@ const SAMPLE_FRACTION: u64 = 5;
 
 /// Requests the article sample and the media checks take.
 fn checks(segments: usize, media: usize, percent: u8) -> usize {
-    media::sample(segments, percent).len() + 2 * media
+    media::import_sample_len(segments, percent) + 2 * media
 }
 
 /// What an import checks beyond the fixed policy.
@@ -92,6 +92,8 @@ fn checks(segments: usize, media: usize, percent: u8) -> usize {
 pub struct Rules {
     /// Share of segments the existence sample probes.
     pub check_percent: u8,
+    /// Verify decoded offsets even when the first and last articles fit.
+    pub verify_article_offsets: bool,
     /// Extra filename globs to drop.
     pub blocklist: Vec<String>,
     /// Media kinds the Arrs owning each lowercased category import.
@@ -102,6 +104,7 @@ impl Default for Rules {
     fn default() -> Self {
         Self {
             check_percent: media::SAMPLE_PERCENT,
+            verify_article_offsets: false,
             blocklist: Vec::new(),
             owners: HashMap::new(),
         }
@@ -301,6 +304,8 @@ struct First {
     file_size: u64,
     total: Option<u32>,
     len: u64,
+    /// Set when offset verification may place this article without reading it again.
+    digest: Option<[u8; 32]>,
     /// For a RAR volume, where its scan reads next past this article; `None` keeps the
     /// file's last article whole.
     resume: Option<u64>,
@@ -312,6 +317,8 @@ impl First {
     /// volume posted in one keeps it whole: its end is read too.
     fn keep(job: &Job, id: String, body: Body, segments: usize) -> Self {
         let len = body.data.len();
+        let digest =
+            (job.verify_article_offsets && segments > 2).then(|| articles::digest(&body.data));
         let scan = scan(&body.data);
         let held = match &scan {
             Some(s) if s.later && segments > 1 => {
@@ -326,6 +333,7 @@ impl First {
             file_size: body.file_size,
             total: body.total,
             len: len as u64,
+            digest,
             resume: scan.map(|s| s.resume),
         }
     }
@@ -438,6 +446,14 @@ struct Chain {
 /// Articles held by the job and the size at which to check for cache evictions again.
 struct Bodies {
     entries: HashMap<String, Held>,
+    /// Last articles and pair probes whose sizes we inferred after a missing or corrupt BODY.
+    unavailable_tails: HashSet<String>,
+    /// Reads that found only copies at another offset or of another decoded length.
+    misplaced: HashMap<String, HashSet<u64>>,
+    /// NZB files to measure on every subsequent pass.
+    remeasure: HashSet<usize>,
+    /// A fresh random spot check must not hide a separate BODY failure.
+    other_failure: bool,
     next_sweep: usize,
 }
 
@@ -445,12 +461,42 @@ impl Default for Bodies {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            unavailable_tails: HashSet::new(),
+            misplaced: HashMap::new(),
+            remeasure: HashSet::new(),
+            other_failure: false,
             next_sweep: SWEEP_EVERY,
         }
     }
 }
 
 impl Bodies {
+    /// A shared ID can be correct at another offset in a different file.
+    /// Only a newly implicated file warrants another pass.
+    fn replan(&mut self, nzb: &Nzb) -> bool {
+        let before = self.remeasure.len();
+        for (i, file) in nzb.files.iter().enumerate() {
+            let Some(first) = self.entries.get(&file.segments[0].id) else {
+                continue;
+            };
+            if file.segments.iter().enumerate().any(|(index, segment)| {
+                self.misplaced
+                    .get(&segment.id)
+                    .is_some_and(|offsets| offsets.contains(&(index as u64 * first.len)))
+            }) {
+                self.remeasure.insert(i);
+            }
+        }
+        if self.remeasure.len() == before {
+            return false;
+        }
+        self.misplaced.clear();
+        self.entries.clear();
+        self.unavailable_tails.clear();
+        self.other_failure = false;
+        true
+    }
+
     fn sweep(&mut self) {
         self.entries.values_mut().for_each(Held::settle);
         let len = self.entries.len();
@@ -467,6 +513,8 @@ struct Job {
     source: Option<(BlobId, i64)>,
     /// A PAR2 repair may follow; an inner NZB has one but no `source`.
     repair: bool,
+    /// Full offset verification applies to imports only. Dry runs keep their own budget.
+    verify_article_offsets: bool,
     requests: Semaphore,
     progress: Arc<Progress>,
     /// Extra filename globs to drop.
@@ -614,11 +662,14 @@ impl Articles for Job {
             let (_slot, probe) = self.slot().await;
             self.progress.request();
             let body = async {
-                if let Some(body) = self.client.repaired(id, expect).await? {
-                    return Ok(body.data);
-                }
                 if let Some(data) = cached {
-                    return Ok(data);
+                    let repair = match self.client.repaired(id, None).await {
+                        Err(infinidysk_nntp::Error::DamagedRepair(_)) => None,
+                        repair => repair?,
+                    };
+                    return Ok(repair
+                        .filter(|b| expect.is_none_or(|e| e.admits_body(b)))
+                        .map_or(data, |b| b.data));
                 }
                 let body = if self.inspected() {
                     self.client
@@ -626,7 +677,7 @@ impl Articles for Job {
                         .await?
                 } else {
                     self.client
-                        .provider_body_with(id, Workload::Queue, Some(&probe), None, expect)
+                        .body_with(id, Workload::Queue, Some(&probe), None, expect)
                         .await?
                 };
                 Ok(body.data)
@@ -634,6 +685,21 @@ impl Articles for Job {
             .await;
             self.progress.answer();
             self.done(&probe);
+            // Archive and readiness reads propagate this error. A verifier's
+            // container walk can instead count the read as inconclusive.
+            if let (Err(infinidysk_nntp::Error::Placement(p)), Some(expected)) = (&body, expect)
+                && p.agree
+                && (expected.offset != p.offset
+                    || p.decoded.is_some_and(|len| !expected.admits(p.offset, len)))
+            {
+                self.bodies()
+                    .misplaced
+                    .entry(id.to_owned())
+                    .or_default()
+                    .insert(expected.offset);
+            } else if body.is_err() {
+                self.bodies().other_failure = true;
+            }
             body
         })
     }
@@ -652,9 +718,14 @@ impl Articles for Job {
             let body = self.client.repaired_omitted(key).await;
             self.progress.answer();
             self.done(&probe);
-            body?
-                .map(|body| body.data)
-                .ok_or(infinidysk_nntp::Error::NotFound)
+            match body {
+                Ok(Some(body)) => Ok(body.data),
+                // No provider has an omitted article, so a lost repair leaves it missing.
+                Ok(None) | Err(infinidysk_nntp::Error::DamagedRepair(_)) => {
+                    Err(infinidysk_nntp::Error::NotFound)
+                }
+                Err(error) => Err(error),
+            }
         })
     }
 }
@@ -673,6 +744,7 @@ fn job(
         client: Arc::clone(client),
         source,
         repair,
+        verify_article_offsets: rules.verify_article_offsets && inspection.is_none(),
         requests: Semaphore::new(CONCURRENCY),
         progress,
         blocklist: rules.blocklist.clone(),
@@ -684,6 +756,24 @@ fn job(
     })
 }
 
+fn classify(kind: Kind, head: &[u8], is_par2: bool) -> Kind {
+    let is_rar = matches!(
+        infinidysk_archive::detect(head),
+        Some(Format::Rar4 | Format::Rar5)
+    );
+    match kind {
+        Kind::Par2 => Kind::Par2,
+        Kind::Rar { .. } if is_rar => kind,
+        Kind::Rar { .. } | Kind::SevenZip { volume: 0, .. } | Kind::Plain if is_par2 => Kind::Par2,
+        Kind::Rar { .. } => Kind::Plain,
+        Kind::Plain if is_rar => Kind::Rar {
+            set: String::new(),
+            volume: u32::MAX,
+        },
+        Kind::Plain | Kind::SevenZip { .. } | Kind::Split { .. } => kind,
+    }
+}
+
 /// The files of `nzb` before filtering and naming: first articles, PAR2 names, segment
 /// layouts, then archive members, with the missing-data error of any dropped sidecar.
 /// `at` gets the time each step ended; `percent` only sizes the progress estimate.
@@ -693,13 +783,24 @@ async fn plan(
     percent: u8,
     started: Instant,
     at: &mut Timings,
+    omitted: &[Omitted],
 ) -> Result<(Vec<Output>, Option<Error>), Error> {
     let data: Vec<_> = nzb
         .files
         .iter()
         .filter(|f| names::classify(f.name()) != Kind::Par2)
         .collect();
-    let rest = data.iter().filter(|f| f.segments.len() > 1).count()
+    let layout_requests = |segments: usize| {
+        if job.verify_article_offsets {
+            segments.saturating_sub(1)
+        } else {
+            usize::from(segments > 1)
+        }
+    };
+    let rest = data
+        .iter()
+        .map(|f| layout_requests(f.segments.len()))
+        .sum::<usize>()
         + checks(
             data.iter().map(|f| f.segments.len()).sum(),
             data.iter()
@@ -712,7 +813,7 @@ async fn plan(
     let firsts = join_all(nzb.files.iter().map(|f| {
         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
         async move {
-            let body = fetch(&job, &id, Some(0)).await?;
+            let body = fetch(&job, &id, Some(Expect::at(0))).await?;
             Ok::<_, Error>(body.map(|body| First::keep(&job, id, body, n)))
         }
     }))
@@ -724,7 +825,26 @@ async fn plan(
     job.step(Step::Par2, rest);
     let par2 = read_par2(job, nzb, &firsts).await?;
     at.par2 = Some(started.elapsed());
-    let inputs: Vec<Input> = nzb
+    // A short first article cannot identify a protected file on its own.
+    // On retry only, allow a unique candidate and check the assembled prefix
+    // against its PAR2 hash before exposing the volume.
+    let mut retry_lengths = HashMap::new();
+    let mut repairs = HashMap::new();
+    for key in omitted {
+        repairs
+            .entry((key.set, key.file, key.file_length))
+            .or_insert_with(Vec::new)
+            .push(*key);
+        retry_lengths.insert(key.file_length, 0usize);
+    }
+    if !omitted.is_empty() {
+        for first in firsts.iter().flatten() {
+            if let Some(count) = retry_lengths.get_mut(&first.file_size) {
+                *count += 1;
+            }
+        }
+    }
+    let mut inputs: Vec<Input> = nzb
         .files
         .iter()
         .zip(firsts)
@@ -732,40 +852,87 @@ async fn plan(
         .map(|(i, (file, first))| {
             let head = first.as_ref().map(|_| job.head(&file.segments[0].id));
             let hash_16k = first.as_ref().zip(head.as_ref()).and_then(|(b, head)| {
-                if b.offset == 0 && (b.len >= HEAD as u64 || b.len == b.file_size) {
+                if b.offset == 0
+                    && (b.len >= HEAD as u64
+                        || b.len == b.file_size
+                        // Below 16 KiB the hash covers the whole source, so a match
+                        // outweighs a higher posted part count.
+                        || (b.file_size == 0 && file.segments.len() == 1))
+                {
                     Some(infinidysk_par2::hash_16k(head))
                 } else {
                     par2.split_hashes.get(&i).copied()
                 }
             });
-            let matched = hash_16k.and_then(|hash| {
-                let bytes = file.bytes();
-                let mut matches = par2.files.iter().filter(|(_, _, f)| {
-                    f.hash_16k == hash && f.length <= bytes && f.length * 100 >= bytes * 95
+            let matched = hash_16k
+                .and_then(|hash| {
+                    let bytes = file.bytes();
+                    let mut matches = par2.files.iter().filter(|(set, _, f)| {
+                        // A short duplicate can leave the listing smaller than the
+                        // source. A committed gap and matching headers establish its length.
+                        f.hash_16k == hash
+                            && ((f.length <= bytes && f.length * 100 >= bytes * 95)
+                                || (first.as_ref().is_some_and(|b| b.file_size == f.length)
+                                    && set.is_some_and(|id| {
+                                        repairs.contains_key(&(id, f.id, f.length))
+                                    })))
+                    });
+                    let candidate = matches.next()?;
+                    let others: Vec<_> = matches.collect();
+                    // Several sets can protect this one file. Its committed repair names
+                    // the set that proves it.
+                    if others.iter().all(|other| other.2.hash == candidate.2.hash)
+                        && let Some((set, size, f)) =
+                            [candidate].iter().chain(&others).find(|(set, _, f)| {
+                                set.is_some_and(|id| repairs.contains_key(&(id, f.id, f.length)))
+                            })
+                    {
+                        return Some((*set, *size, f, true));
+                    }
+                    // Disagreeing candidates still name the file. A proof binds only when every
+                    // candidate carries the same one, and
+                    // prefix matching cannot choose between recovery sets.
+                    let agreed = others
+                        .iter()
+                        .all(|other| (other.1, &other.2) == (candidate.1, &candidate.2));
+                    let set = candidate
+                        .0
+                        .filter(|_| others.iter().all(|other| *other == candidate));
+                    Some((set, candidate.1, &candidate.2, agreed))
+                })
+                .or_else(|| {
+                    let b = first.as_ref()?;
+                    if omitted.is_empty()
+                        || hash_16k.is_some()
+                        || b.offset != 0
+                        || retry_lengths.get(&b.file_size) != Some(&1)
+                    {
+                        return None;
+                    }
+                    let mut candidates = par2
+                        .files
+                        .iter()
+                        .filter(|(_, _, f)| f.length == b.file_size);
+                    let (Some((Some(set), size, f)), None) = (candidates.next(), candidates.next())
+                    else {
+                        return None;
+                    };
+                    repairs.contains_key(&(*set, f.id, f.length)).then_some((
+                        Some(*set),
+                        *size,
+                        f,
+                        true,
+                    ))
                 });
-                let first = matches.next()?;
-                let others: Vec<_> = matches.collect();
-                // Disagreeing candidates still name the file. A proof binds only when every
-                // candidate carries the same one, and
-                // prefix matching cannot choose between recovery sets.
-                let agreed = others
-                    .iter()
-                    .all(|other| (other.1, &other.2) == (first.1, &first.2));
-                let set = first
-                    .0
-                    .filter(|_| others.iter().all(|other| *other == first));
-                Some((set, first.1, &first.2, agreed))
-            });
             let name =
                 matched.map_or_else(|| file.name().to_owned(), |(_, _, f, _)| f.name.clone());
             let kind = match (names::classify(&name), first.as_ref(), head.as_deref()) {
                 (Kind::Par2, _, _) => Kind::Par2,
                 (kind, None, _) | (kind, _, None) => kind,
+                // Matched by its length alone. The signature can be the damaged part, so
+                // the proof decides.
+                (kind @ Kind::Rar { .. }, ..) if matched.is_some() && hash_16k.is_none() => kind,
                 (kind, Some(b), Some(head)) => {
-                    let is_rar = matches!(
-                        infinidysk_archive::detect(head),
-                        Some(Format::Rar4 | Format::Rar5)
-                    );
                     let protected = matched.is_some()
                         || (par2.parity[i]
                             && hash_16k.is_some_and(|hash| {
@@ -777,21 +944,7 @@ async fn plan(
                                 })
                             }));
                     let is_par2 = !protected && par2.parity[i];
-                    match kind {
-                        Kind::Par2 => Kind::Par2,
-                        Kind::Rar { .. } if is_rar => kind,
-                        Kind::Rar { .. } | Kind::SevenZip { volume: 0, .. } | Kind::Plain
-                            if is_par2 =>
-                        {
-                            Kind::Par2
-                        }
-                        Kind::Rar { .. } => Kind::Plain,
-                        Kind::Plain if is_rar => Kind::Rar {
-                            set: String::new(),
-                            volume: u32::MAX,
-                        },
-                        Kind::Plain | Kind::SevenZip { .. } | Kind::Split { .. } => kind,
-                    }
+                    classify(kind, head, is_par2)
                 }
             };
             Input {
@@ -811,6 +964,51 @@ async fn plan(
         })
         .collect();
 
+    // The first listed ID may be a later part. A repaired header has no
+    // message ID, so never cache it under that ID (or a shared empty ID).
+    let mut recovered = HashMap::new();
+    let mut headers: HashMap<_, _> = omitted
+        .iter()
+        .filter(|k| k.range.start == 0)
+        .map(|k| ((k.set, k.file, k.file_length), k))
+        .collect();
+    if !headers.is_empty() {
+        for (i, input) in inputs.iter_mut().enumerate() {
+            // A provider may now have part one. If its prefix claims a
+            // repaired source, verify that posting just as strictly.
+            let claims_header = input.proof.as_ref().is_some_and(|p| {
+                p.set_id
+                    .is_some_and(|set| headers.contains_key(&(set, p.file_id, p.file_length)))
+            });
+            if input.kind == Kind::Par2 || (input.first.is_some() && !claims_header) {
+                continue;
+            }
+            // A blocked subject may hide wanted media. Preserve transient
+            // errors before filtering and leave missing sidecars to layout.
+            let result = match layout::recovered(job, input, &par2, omitted).await {
+                Ok((volume, head)) => {
+                    input.name.clone_from(&volume.name);
+                    input.kind = match names::classify(&input.name) {
+                        // A verified standalone 7z can have two opaque names.
+                        Kind::Plain
+                            if infinidysk_archive::detect(&head) == Some(Format::SevenZip) =>
+                        {
+                            Kind::SevenZip {
+                                set: input.name.clone(),
+                                volume: 0,
+                            }
+                        }
+                        kind => classify(kind, &head, false),
+                    };
+                    input.source = NameSource::Par2;
+                    Ok(volume)
+                }
+                Err(error @ Error::Missing(_)) => Err(error),
+                Err(error) => return Err(error),
+            };
+            recovered.insert(i, result);
+        }
+    }
     let wanted: Vec<usize> = (0..inputs.len())
         .filter(|&i| {
             let input = &inputs[i];
@@ -821,6 +1019,54 @@ async fn plan(
             }
         })
         .collect();
+    // The repaired sidecars that no file claims.
+    let mut lost = HashSet::new();
+    // A prefix can match more than one posting. Do not assign the same
+    // committed omission to whichever file happened to be listed first.
+    if !repairs.is_empty() {
+        let claim = |i: usize| match recovered.get(&i) {
+            Some(Ok(volume)) => volume.parts[0].proof.as_ref(),
+            _ => inputs[i].proof.as_ref(),
+        };
+        let mut claimed = HashSet::new();
+        for &i in &wanted {
+            if let Some(proof) = claim(i)
+                && let Some(set) = proof.set_id
+            {
+                let key = (set, proof.file_id, proof.file_length);
+                if repairs.contains_key(&key) && !claimed.insert(key) {
+                    return Err(lacks(&inputs[i].name));
+                }
+                // A prefix match alone cannot account for a missing file.
+                if matches!(recovered.get(&i), Some(Ok(_))) {
+                    headers.remove(&key);
+                }
+            }
+        }
+        // A changed first article hides which file a committed repair belongs to. It can
+        // even pass for another protected file. Never let other outputs hide lost media
+        // or a volume.
+        for key in repairs.keys() {
+            // Files that are not wanted count too.
+            let mut claims = (0..inputs.len()).filter_map(claim);
+            if claims.any(|p| (p.set_id, p.file_id, p.file_length) == (Some(key.0), key.1, key.2)) {
+                continue;
+            }
+            // The file ID binds the name, also when the set is ambiguous or unreadable.
+            let mut files = par2.files.iter().map(|(_, _, f)| f);
+            let file = files.find(|f| (f.id, f.length) == (key.1, key.2));
+            let name = file.map(|f| f.name.as_str());
+            if name.is_some_and(|name| match names::classify(name) {
+                Kind::Par2 => true,
+                Kind::Plain => media::kind(name).is_none() || job.blocks(name),
+                _ => false,
+            }) {
+                lost.insert((key.1, key.2));
+            } else if !headers.contains_key(key) {
+                return Err(lacks(name.unwrap_or("a repaired file")));
+            }
+        }
+    }
     // Later steps read only wanted files again.
     if wanted.len() < inputs.len() {
         let keep: HashSet<&str> = wanted.iter().map(|&i| inputs[i].ids[0].as_str()).collect();
@@ -837,8 +1083,13 @@ async fn plan(
     let downstream = checks(wanted_segments, wanted_media, percent);
     job.step(
         Step::Layouts,
-        wanted.iter().filter(|&&i| inputs[i].ids.len() > 1).count() + downstream,
+        wanted
+            .iter()
+            .map(|&i| layout_requests(inputs[i].ids.len()))
+            .sum::<usize>()
+            + downstream,
     );
+    let remeasure = job.bodies().remeasure.clone();
     let layouts = join_all(wanted.iter().map(|&i| {
         let job = Arc::clone(job);
         let input = &inputs[i];
@@ -849,10 +1100,31 @@ async fn plan(
             input.proof.clone(),
         );
         let gap = nzb.files[i].gap;
+        let pairs = if job.verify_article_offsets {
+            Vec::new()
+        } else {
+            layout::suspects(&nzb.files[i].segments)
+        };
+        let conflict = par2.nonuniform.contains(&i) || remeasure.contains(&i);
         // RAR headers say how much of each volume the members use, so a volume cut short
         // fails when its sets are read.
         let archive = matches!(input.kind, Kind::Rar { .. });
+        let repairs = proof
+            .as_ref()
+            .and_then(|p| repairs.remove(&(p.set_id?, p.file_id, p.file_length)))
+            .unwrap_or_default();
+        // This is a lost sidecar, or can be one under another name, with its gap unseen.
+        // ponytail: one that now starts like another protected file keeps that file's
+        // proof unchecked. Hash files of about its length if that is ever seen.
+        let lost = lost.iter().any(|&(file, length)| match (&proof, &first) {
+            (Some(proof), _) => (proof.file_id, proof.file_length) == (file, length),
+            (None, first) => first.as_ref().is_some_and(|b| b.file_size == length),
+        });
+        let recovered = recovered.remove(&i);
         async move {
+            if let Some(result) = recovered {
+                return result.map(|volume| (volume, None));
+            }
             let Some(first) = first else {
                 // The first listed segment may be a later part: the NZB, not the
                 // providers, lacks the start of the file.
@@ -861,7 +1133,18 @@ async fn plan(
                     _ => missing(&name),
                 });
             };
-            layout(&job, name, ids, first, proof, gap, archive).await
+            if lost {
+                return Err(lacks(&name));
+            }
+            // The original listing can still have a plausible count and both ends.
+            if !repairs.is_empty() {
+                let (volume, head) = layout::repaired(&job, name, &ids, proof, &repairs).await?;
+                return Ok((volume, Some(head)));
+            }
+            let volume = layout(
+                &job, name, ids, &pairs, first, proof, gap, conflict, archive,
+            );
+            volume.await.map(|volume| (volume, None))
         }
     }))
     .await;
@@ -869,8 +1152,19 @@ async fn plan(
     let mut volumes: BTreeMap<usize, Volume> = BTreeMap::new();
     let mut dropped_missing = None;
     for (&i, layout) in wanted.iter().zip(layouts) {
+        let sizeless = inputs[i].first.as_ref().is_some_and(|b| b.file_size == 0);
+        let layout = match layout {
+            Ok((volume, head)) if sizeless => layout::check_length(job, &volume, &par2)
+                .await
+                .map(|()| (volume, head)),
+            layout => layout,
+        };
         match layout {
-            Ok(volume) => {
+            Ok((volume, head)) => {
+                // The first read can have had another signature than the proved bytes.
+                if let Some(head) = head {
+                    inputs[i].kind = classify(names::classify(&inputs[i].name), &head, false);
+                }
                 volumes.insert(i, volume);
             }
             // A sidecar may go missing; media files and archive volumes fail the release.
@@ -878,12 +1172,48 @@ async fn plan(
                 if inputs[i].kind == Kind::Plain && media::kind(&inputs[i].name).is_none() =>
             {
                 tracing::warn!(file = %inputs[i].name, reason = %error, "dropping file");
-                // Only PAR2 routing needs its reason; without it SAB history is unchanged.
-                if job.repair {
+                // Keep the cause for repair and for an inner NZB whose
+                // earlier read exposed a misplaced article.
+                if job.repair || remeasure.contains(&i) {
                     dropped_missing.get_or_insert(error);
                 }
             }
             Err(error) => return Err(error),
+        }
+    }
+    // An obfuscated subject can look like a disposable sidecar until its
+    // header verifies. Never let another output hide lost media or a volume.
+    if !headers.is_empty() {
+        for (set, _, file) in &par2.files {
+            let Some(key) = set.and_then(|set| headers.remove(&(set, file.id, file.length))) else {
+                continue;
+            };
+            match names::classify(&file.name) {
+                Kind::Par2 => continue,
+                // Even the protected name may hide an archive. A vanished
+                // patch cannot establish that this was a disposable sidecar.
+                Kind::Plain if media::kind(&file.name).is_none() || job.blocks(&file.name) => {
+                    let head = layout::patch(job, &file.name, key).await?;
+                    // A small patch can end inside the signature.
+                    if ![
+                        rar::RAR4_SIGNATURE,
+                        rar::RAR5_SIGNATURE,
+                        sevenzip::SIGNATURE,
+                    ]
+                    .iter()
+                    .any(|sig| head.starts_with(sig) || sig.starts_with(&head))
+                    {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            return Err(lacks(&file.name));
+        }
+        if !headers.is_empty() {
+            return Err(Error::Missing(
+                "PAR2 cannot identify a repaired first article.".into(),
+            ));
         }
     }
     // Set only now: a layout that failed above fails this step.
@@ -975,11 +1305,44 @@ pub async fn import(
     verifier: Option<&dyn Verifier>,
     source: Option<(BlobId, i64)>,
     repair: bool,
+    omitted: &[Omitted],
+) -> Result<Imported, Error> {
+    let job = &job(client, rules, password, progress, None, source, repair);
+    // A read after layout can disprove the listed order even with unique
+    // IDs and consecutive numbers. Rebuild any archive members cut from
+    // the old layout. Each NZB file can trigger at most one more pass.
+    // ponytail: finding one reordered file per pass can make traffic quadratic.
+    // Cache measured layouts across passes if such jobs become common.
+    loop {
+        let result = attempt(job, nzb, release, category, rules, verifier, omitted).await;
+        let mut bodies = job.bodies();
+        if bodies.misplaced.is_empty() {
+            return result;
+        }
+        if let Err(error) = &result
+            && (bodies.other_failure || !matches!(error, Error::Missing(_)))
+        {
+            return result;
+        }
+        if !bodies.replan(nzb) {
+            return result.and_then(|_| Err(misplaced(release)));
+        }
+    }
+}
+
+async fn attempt(
+    job: &Arc<Job>,
+    nzb: &Nzb,
+    release: &str,
+    category: &str,
+    rules: &Rules,
+    verifier: Option<&dyn Verifier>,
+    omitted: &[Omitted],
 ) -> Result<Imported, Error> {
     let started = Instant::now();
-    let job = &job(client, rules, password, progress, None, source, repair);
     let mut at = Timings::default();
-    let (outputs, dropped_missing) = plan(job, nzb, rules.check_percent, started, &mut at).await?;
+    let (outputs, dropped_missing) =
+        plan(job, nzb, rules.check_percent, started, &mut at, omitted).await?;
     let [firsts_at, par2_at, layouts_at, sets_at] =
         [at.headers, at.par2, at.layouts, at.archives].map(Option::unwrap_or_default);
 

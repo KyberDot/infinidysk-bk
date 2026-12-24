@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use infinidysk_core::repair::Patch;
 use infinidysk_db::repair::{MAX_PATCHES, Source};
+use infinidysk_db::repair_jobs::{Claim, Settlement};
 use infinidysk_nntp::patch::Durable;
 use infinidysk_vfs::{Vfs, WriteLease};
 use tokio::sync::oneshot;
@@ -21,7 +22,8 @@ pub(super) struct RefreshBusy;
 
 #[derive(Clone)]
 pub struct Publisher {
-    pub(super) claim: Option<infinidysk_db::repair_jobs::Claim>,
+    /// A worker's result, saved with the work it publishes.
+    pub(super) settlement: Option<Settlement>,
     tasks: TaskTracker,
     pub(super) shutdown: CancellationToken,
     repairs: Arc<Repairs>,
@@ -44,7 +46,7 @@ impl Publisher {
             "repair and delivery database owners differ"
         );
         Ok(Self {
-            claim: None,
+            settlement: None,
             tasks: TaskTracker::new(),
             shutdown: CancellationToken::new(),
             repairs,
@@ -79,8 +81,22 @@ impl Publisher {
         metadata: Option<Vec<u8>>,
         stopped: &CancellationToken,
     ) -> Result<bool> {
+        let updates = metadata
+            .map(|data| (source.clone(), data))
+            .into_iter()
+            .collect();
+        self.publish_files(source, receipts, updates, stopped).await
+    }
+
+    pub(super) async fn publish_files(
+        &self,
+        source: Source,
+        receipts: Vec<Durable>,
+        metadata: Vec<(Source, Vec<u8>)>,
+        stopped: &CancellationToken,
+    ) -> Result<bool> {
         anyhow::ensure!(
-            receipts.len() <= MAX_PATCHES && (!receipts.is_empty() || metadata.is_some()),
+            receipts.len() <= MAX_PATCHES && (!receipts.is_empty() || !metadata.is_empty()),
             "invalid repair batch size"
         );
         let (publisher, stopped) = (self.clone(), stopped.clone());
@@ -110,7 +126,7 @@ impl Publisher {
         &self,
         source: Source,
         receipts: Vec<Durable>,
-        metadata: Option<Vec<u8>>,
+        metadata: Vec<(Source, Vec<u8>)>,
         stopped: &CancellationToken,
         // Only native invalidation can report before finalization ends.
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] settle: &mut Option<
@@ -154,9 +170,9 @@ impl Publisher {
 
         let (paused, publication) = loop {
             // No COMMIT has started, so a stop may drop a SELECT waiting on a lock.
-            if let Some(claim) = self.claim {
+            if let Some(settlement) = &self.settlement {
                 let cancelled = tokio::select! {
-                    cancelled = self.repairs.db.par2_cancelled(claim) => cancelled?,
+                    cancelled = self.repairs.db.par2_cancelled(settlement.claim) => cancelled?,
                     () = stopped.cancelled() => return Err(refused()),
                 };
                 if cancelled {
@@ -195,13 +211,7 @@ impl Publisher {
             writers = publication.writers() => writers,
             () = stopped.cancelled() => return Err(refused()),
         };
-        let commit = self.commit(
-            receipts,
-            &source,
-            &patches,
-            metadata.as_deref(),
-            &mut lifecycle,
-        );
+        let commit = self.commit(receipts, &source, &patches, metadata, &mut lifecycle);
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.mount
             && let Some(mut native) = mount.capture(&mut writers)?
@@ -232,6 +242,10 @@ impl Publisher {
             // A SQL error can leave the outcome uncertain. Reconcile those
             // writes too, independent of a caller cancelling after COMMIT.
             let refresh = native.finish(&publication, &self.shutdown);
+            // COMMIT announced the result before this refresh was pending.
+            if refresh.is_ok() && self.settlement.is_some() {
+                self.repairs.db.notify(infinidysk_db::Change::Health);
+            }
             // Serialize manual restarts with registration, never with kernel I/O.
             drop(lifecycle);
             if let Some(settle) = settle.take() {
@@ -257,39 +271,48 @@ impl Publisher {
     }
 
     /// Receipts keep staged files from eviction until the transaction settles.
-    /// References and metadata commit together, so neither is visible alone.
+    /// References, metadata and a worker's result commit together, so none is visible alone.
     async fn commit(
         &self,
         receipts: Vec<Durable>,
         source: &Source,
         patches: &[Patch],
-        metadata: Option<&[u8]>,
-        published: &mut Option<infinidysk_db::repair_jobs::Claim>,
+        metadata: Vec<(Source, Vec<u8>)>,
+        published: &mut Option<Claim>,
     ) -> Result<bool> {
         let db = &self.repairs.db;
-        let coverage = self.claim.filter(|_| metadata.is_some());
-        if !patches.is_empty() || coverage.is_some() {
+        let settlement = self.settlement;
+        if !patches.is_empty() || settlement.is_some() {
             let replacements = receipts
                 .iter()
                 .filter_map(|receipt| receipt.replaces().map(|old| (receipt.patch().id, old)))
                 .collect();
             let committed = db
-                .publish_replacements(receipts, source, patches, metadata, replacements, coverage)
+                .publish_replacements(
+                    receipts,
+                    source,
+                    patches,
+                    metadata,
+                    replacements,
+                    settlement,
+                )
                 .await
-                .context("repair references could not be published");
+                .context("could not confirm publication of repair references");
             // A lost COMMIT reply can still mean the repair is visible.
             if !patches.is_empty() && !matches!(committed, Ok(false)) {
                 self.repairs.copy_wake.notify_one();
             }
-            if !matches!(committed, Ok(false)) && self.claim.is_some() {
-                *published = self.claim;
+            if !matches!(committed, Ok(false))
+                && let Some(settlement) = settlement
+            {
+                *published = Some(settlement.claim);
             }
             return committed;
         }
-        let Some(metadata) = metadata else {
-            return Ok(true);
+        let [(_, data)] = metadata.as_slice() else {
+            anyhow::bail!("metadata batch requires a repair claim");
         };
-        db.publish_repair_metadata(source, metadata, None)
+        db.publish_repair_metadata(source, data, None)
             .await
             .context("repaired file metadata could not be published")
     }

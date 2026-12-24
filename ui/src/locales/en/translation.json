@@ -812,11 +812,11 @@
       "title": "Library cleanup on hold"
     },
     "rejected": {
-      "description": "Health asked an Arr to replace these. An NZB with the same name or the same articles fails to import until the block expires, so the Arr picks a different release.",
       "expires": "Expires",
       "rejected": "Rejected",
       "release": "Release",
       "shown": "{{shown, number}} of {{total, number}}",
+      "summary": "Health asked an Arr to replace these releases. Until the block expires, the queue rejects an NZB if a file’s first article ID matches a remembered ID. If only the name matches, the queue checks every article for availability.",
       "title": "Rejected releases"
     },
     "repair": {
@@ -910,10 +910,6 @@
     "version": {
       "built_after": "{{build}}, built after {{version}}",
       "built_after_commit": "{{build}}, built after {{version}} from {{commit}}",
-      "link": "infinidysk {{version}}. System",
-      "link_channel": "infinidysk {{channel}} build {{version}}. System",
-      "link_channel_update": "infinidysk {{channel}} build {{version}}. System. Update available",
-      "link_update": "infinidysk {{version}}. System. Update available",
       "update_available": "Update available"
     }
   },
@@ -1473,27 +1469,27 @@
     "enable": "Enable {{name}}",
     "event": {
       "health_action_needed": {
-        "hint": "A file enters the Needs action list on the Health page.",
+        "details": "Shows the file name when a file enters Needs action on the Health page.",
         "label": "File needs action"
       },
       "health_recovered": {
-        "hint": "A scheduled check finds that a file needing action is usable again.",
+        "details": "Shows the file name when a scheduled check finds that a file needing action is usable again.",
         "label": "File recovered"
       },
       "provider_recovered": {
-        "hint": "A provider that was unavailable works again.",
+        "details": "Shows the provider name when it becomes available again.",
         "label": "Provider recovered"
       },
       "provider_unavailable": {
-        "hint": "A provider has been unavailable for five minutes.",
+        "details": "Shows the provider name after five minutes of unavailability.",
         "label": "Provider unavailable"
       },
       "queue_import_completed": {
-        "hint": "An NZB was imported. Successful imports are grouped for 30 seconds.",
+        "details": "Shows import names, categories, sizes and file counts. Completed imports are grouped for 30 seconds.",
         "label": "Import completed"
       },
       "queue_import_failed": {
-        "hint": "An NZB was refused or failed to import. Failures are grouped for 30 seconds.",
+        "details": "Shows import names and reasons for refused or failed imports. Failures are grouped for 30 seconds.",
         "label": "Import failed"
       }
     },
@@ -1870,6 +1866,14 @@
       },
       "verify_unknown": "Availability for {{file}}: <state>{{state}}</state>"
     },
+    "assessment": {
+      "affected_slices_one": "{{count, number}} affected slice in this set",
+      "affected_slices_other": "{{count, number}} affected slices in this set",
+      "selected_rows_one": "{{count, number}} independent recovery row selected",
+      "selected_rows_other": "{{count, number}} independent recovery rows selected",
+      "source_left": "Estimated source data left to process in this set: {{size}}",
+      "source_left_unknown": "Source data left to process in this set is unknown"
+    },
     "bucket": {
       "access": {
         "connecting": "Connecting…",
@@ -2019,16 +2023,31 @@
       "source_set": "Source set / import {{id}}",
       "title": "Article checks and repairs"
     },
+    "phase_count": {
+      "input_slices_one": "{{completed, number}} of {{count, number}} intact slice used",
+      "input_slices_other": "{{completed, number}} of {{count, number}} intact slices used",
+      "posted_files_one": "{{completed, number}} of {{count, number}} posted file examined",
+      "posted_files_other": "{{completed, number}} of {{count, number}} posted files examined",
+      "recovery_rows_one": "{{completed, number}} of {{count, number}} independent recovery row selected",
+      "recovery_rows_other": "{{completed, number}} of {{count, number}} independent recovery rows selected",
+      "slices_one": "{{completed, number}} of {{count, number}} slice checked",
+      "slices_other": "{{completed, number}} of {{count, number}} slices checked",
+      "verified_files_one": "{{completed, number}} of {{count, number}} file verified",
+      "verified_files_other": "{{completed, number}} of {{count, number}} files verified"
+    },
+    "previous_attempt": "Previous attempt · <reason>{{reason}}</reason>",
     "progress": {
       "articles_checked_one": "{{checked, number}} of {{count, number}} articles checked",
       "articles_checked_other": "{{checked, number}} of {{count, number}} articles checked",
       "attempts": "Attempts used: {{attempts, number}}",
-      "from_providers": "{{size}} from providers",
-      "missing_one": "{{count, number}} missing",
-      "missing_other": "{{count, number}} missing",
-      "provider_reads_one": "{{count, number}} provider reads finished",
-      "provider_reads_other": "{{count, number}} provider reads finished",
+      "decoded_from_providers": "{{size}} decoded from providers",
+      "misses_one": "{{count, number}} miss",
+      "misses_other": "{{count, number}} misses",
       "read_for_checks": "{{size}} read for checks",
+      "read_requests_one": "{{count, number}} read request completed",
+      "read_requests_other": "{{count, number}} read requests completed",
+      "read_requests_about": "About repair read requests",
+      "read_requests_tip": "Each request can try several providers, and the total includes repeats, failed reads and cached misses.",
       "retry_after": "Retry after {{time}}",
       "saved": "{{size}} saved",
       "verified": "{{size}} verified"
@@ -2881,6 +2900,7 @@
     },
     "imports": {
       "arr_queue": "Arr queue",
+      "availability_hint": "Checks article availability before import completes. At 100%, a passed import counts as its first health check. The sample alone can miss misplaced articles.",
       "blocklist": "Blocked files",
       "blocklist_add": "Add pattern",
       "blocklist_empty": "None. Only the built-in list applies.",
@@ -2901,7 +2921,8 @@
       "retention_hint": "How long an NZB stays stored after its job and files are gone. 0 deletes it at once.",
       "retention_tip": "So the same NZB sent again reuses it. History itself is forgotten after 30 days; downloads stay.",
       "sample": "Import sample size",
-      "sample_hint": "Checked before an import completes. At 100%, a passed import counts as its first health check; the whole file is not downloaded."
+      "verify_offsets": "Verify article offsets",
+      "verify_offsets_hint": "Reads whole files before import completes to find missing parts hidden by duplicates. This slows imports and can use substantial provider quota."
     },
     "library": {
       "dirs": {
@@ -3129,6 +3150,7 @@
       "api_key_reveal": "Reveal API key",
       "categories": "Categories",
       "categories_hint": "Categories available to SAB clients for organizing imported NZBs. Only letters, numbers, and dashes are allowed.",
+      "categories_remove": "Remove category {{name}}",
       "clear_key": "Clear saved key",
       "connection": "Connection",
       "copy_host": "Copy host",

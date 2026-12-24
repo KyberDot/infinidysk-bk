@@ -10,10 +10,11 @@ use crate::article::{Body, Expect, Placement};
 use crate::breaker::{Breaker, Outcome};
 use crate::connection::validate_message_id;
 use crate::downloads::{Demand, Downloads, Lane};
+use crate::io_runtime::{IoRuntime, IoRuntimeStats};
 use crate::missing::Missing;
 use crate::pool::{
-    Command, DisplacedHandle, Failure, FetchGuard, Guarded, Load, Ownership, Pool, ProviderSlots,
-    Tag, join_all,
+    CachePolicy, Command, DisplacedHandle, Failure, FetchGuard, Guarded, Load, Ownership, Pool,
+    ProviderSlots, Tag, join_all,
 };
 use crate::stall::StallGuard;
 use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
@@ -28,7 +29,7 @@ pub use diagnostic::{
     OpenPlan, Opening, QUIT_MAX_BYTES, Refused, Reserve, SETUP_ATTEMPT_MAX_BYTES, Sibling,
 };
 
-/// Sees every body a request returns, with the message-id, who asked, and whether the
+/// Sees bodies eligible for caching, with the message-id, who asked, and whether the
 /// caller had already left (the reply was drained to keep the connection in sync).
 pub type BodySink = Box<dyn Fn(&str, Workload, &Body, bool) + Send + Sync>;
 
@@ -104,6 +105,8 @@ pub struct Client {
     retired: Mutex<Vec<Weak<Downloads>>>,
     /// Replaced and detached pools, by settings id, until their last slot is gone.
     retired_pools: Mutex<Vec<(String, Ownership)>>,
+    /// Dedicated NNTP I/O runtime shared across all provider pools on this client.
+    io_runtime: Option<Arc<IoRuntime>>,
 }
 
 struct Known {
@@ -212,6 +215,16 @@ struct Preference {
     fallback_load: usize,
 }
 
+struct PreferenceQuery<'a> {
+    workload: Workload,
+    lane: Lane,
+    size: Option<u32>,
+    head: Option<&'a Entry>,
+    avoid: Option<u32>,
+    is_hedge: bool,
+    ramping: bool,
+}
+
 impl Entry {
     fn group(&self) -> &str {
         &self.group
@@ -222,15 +235,16 @@ impl Entry {
         !self.breaker.is_open() && !self.provider.pool.exhausted() && !self.provider.pool.blocked()
     }
 
-    fn preference(
-        &self,
-        workload: Workload,
-        lane: Lane,
-        size: Option<u32>,
-        head: Option<&Self>,
-        avoid: Option<u32>,
-        is_hedge: bool,
-    ) -> Preference {
+    fn preference(&self, query: &PreferenceQuery<'_>) -> Preference {
+        let PreferenceQuery {
+            workload,
+            lane,
+            size,
+            head,
+            avoid,
+            is_hedge,
+            ramping,
+        } = *query;
         let pool = &self.provider.pool;
         let stream = workload == Workload::Stream;
         let breaker_due = self.breaker.probe_due() || pool.probe_due();
@@ -248,7 +262,7 @@ impl Entry {
         // free permit and socket; fall back to total load only when saturated.
         let (saturated, primary_load, fallback_load) = match workload {
             Workload::Stream => {
-                let saturated = !pool.stream_ready(lane, size, avoid);
+                let saturated = !pool.stream_ready(lane, size, avoid, ramping);
                 let fallback = if saturated { pool.busy_permille() } else { 0 };
                 (saturated, pool.stream_busy_permille(), fallback)
             }
@@ -294,6 +308,17 @@ impl Entry {
 impl Client {
     /// Without providers, articles with no repair fail with [`Error::Unavailable`].
     pub fn new(providers: impl IntoIterator<Item = Provider>) -> Self {
+        Self::with_io_runtime(providers, None)
+    }
+
+    /// Builds a client whose unconfigured provider pools (including replaced, retired, and
+    /// diagnostic detached pools) default to `io_runtime` for NNTP socket I/O when provided.
+    /// Pools already bound via [`Pool::with_io_runtime`] keep their explicit runtime;
+    /// [`io_runtime_stats`](Self::io_runtime_stats) reports this client's default runtime.
+    pub fn with_io_runtime(
+        providers: impl IntoIterator<Item = Provider>,
+        io_runtime: Option<Arc<IoRuntime>>,
+    ) -> Self {
         let client = Self {
             providers: RwLock::new(Arc::new([])),
             checks: checks::Checks::default(),
@@ -308,9 +333,16 @@ impl Client {
             admitted: Arc::default(),
             retired: Mutex::default(),
             retired_pools: Mutex::default(),
+            io_runtime,
         };
         client.replace(providers);
         client
+    }
+
+    /// Live utilization and sharding metrics for the dedicated NNTP I/O runtime, if enabled.
+    #[must_use]
+    pub fn io_runtime_stats(&self) -> Option<IoRuntimeStats> {
+        self.io_runtime.as_ref().map(|io| io.stats())
     }
 
     /// Switches every new request to `providers`, with fresh circuit breakers.
@@ -359,6 +391,9 @@ impl Client {
                     provider
                         .pool
                         .set_slots(Arc::clone(&known[index].retired_slots));
+                    if let Some(io) = &self.io_runtime {
+                        provider.pool.set_io_runtime(Arc::clone(io));
+                    }
                     let group = provider.backbone.clone().unwrap_or_else(|| {
                         format!(
                             "{}\0{}:{}",
@@ -797,14 +832,15 @@ impl Client {
                     && message_id.is_none_or(|id| !self.missing.peek(entry.group(), id))
             })
             .map(|entry| {
-                entry.preference(
-                    Workload::Stream,
-                    Lane::Blocking,
-                    Some(size),
+                entry.preference(&PreferenceQuery {
+                    workload: Workload::Stream,
+                    lane: Lane::Blocking,
+                    size: Some(size),
                     head,
-                    hint.connection,
-                    true,
-                )
+                    avoid: hint.connection,
+                    is_hedge: true,
+                    ramping: false,
+                })
             })
             .min()
             .is_some_and(|preference| !preference.saturated)
@@ -994,6 +1030,33 @@ impl Client {
             .await
     }
 
+    /// [`body`](Self::body) for a one-time import that sizes a file from its articles: one
+    /// without `=ybegin size=` counts as corrupt and the next provider is tried.
+    pub async fn sized_body(&self, message_id: &str) -> Result<Body, Error> {
+        let tag = Tag {
+            workload: Workload::Queue,
+            needs_size: true,
+            ..Tag::UNTRACKED
+        };
+        self.body_tagged(message_id, tag).await
+    }
+
+    /// Fetch a one-time import probe. Leave the file retryable if a quota kept
+    /// a possible copy unchecked, even when a different backbone returned 430.
+    /// Like [`sized_body`](Self::sized_body), it needs the posted file size.
+    pub async fn migration_body(&self, message_id: &str) -> Result<Body, Error> {
+        let tag = Tag {
+            workload: Workload::Queue,
+            strict_quota: true,
+            needs_size: true,
+            ..Tag::UNTRACKED
+        };
+        match self.body_tagged(message_id, tag).await {
+            Err(Error::PartialQuota(_)) => Err(Error::QuotaExhausted),
+            result => result,
+        }
+    }
+
     /// [`body`](Self::body), sending decoded bytes to `progress` as they arrive once it is
     /// wanted. With `expect` (where the caller's layout puts the article), a provider
     /// serving a copy posted elsewhere counts as corrupt and the next provider is tried.
@@ -1015,6 +1078,29 @@ impl Client {
             ..Tag::UNTRACKED
         };
         self.body_tagged(message_id, tag).await
+    }
+
+    /// Scan queue articles without filling the playback cache. The initial read
+    /// includes committed repairs. A subsequent placement probe (`expect` set)
+    /// asks providers alone, since the local copy's range is already known.
+    pub async fn scan_body(
+        &self,
+        message_id: &str,
+        probe: &Probe,
+        expect: Option<Expect>,
+    ) -> Result<Body, Error> {
+        let tag = Tag {
+            workload: Workload::Queue,
+            probe: Some(probe.clone()),
+            expect,
+            cache: CachePolicy::SkipBody,
+            ..Tag::UNTRACKED
+        };
+        if expect.is_some() {
+            self.provider_body_tagged(message_id, tag).await
+        } else {
+            self.body_tagged(message_id, tag).await
+        }
     }
 
     /// Provider-only BODY after a caller has checked repairs, or for diagnostics.
@@ -1047,10 +1133,50 @@ impl Client {
         probe: Option<&Probe>,
         run: Option<&Arc<RunBudget>>,
     ) -> Result<Body, Error> {
+        self.provider_body_placed_within(message_id, workload, probe, run, None)
+            .await
+    }
+
+    /// Keep the transfer budget across providers when a repaired layout requires
+    /// a particular copy of a message ID. Repair places and proves articles by their posted
+    /// file size, so one without it counts as corrupt.
+    pub async fn provider_body_placed_within(
+        &self,
+        message_id: &str,
+        workload: Workload,
+        probe: Option<&Probe>,
+        run: Option<&Arc<RunBudget>>,
+        expect: Option<Expect>,
+    ) -> Result<Body, Error> {
         let tag = Tag {
+            expect,
             workload,
             probe: probe.cloned(),
             run: run.cloned(),
+            needs_size: true,
+            ..Tag::UNTRACKED
+        };
+        self.provider_body_tagged(message_id, tag).await
+    }
+
+    /// [`provider_body_placed_within`](Self::provider_body_placed_within) for a PAR2 repair
+    /// that reads an article again. A miss or corrupt copy is evidence of new damage here,
+    /// so it comes back as [`Error::PartialQuota`] while a provider skipped for its quota
+    /// may still hold the article. An answer from the same backbone covers that provider.
+    pub async fn repair_body(
+        &self,
+        message_id: &str,
+        probe: Option<&Probe>,
+        run: Option<&Arc<RunBudget>>,
+        expect: Option<Expect>,
+    ) -> Result<Body, Error> {
+        let tag = Tag {
+            workload: Workload::Health,
+            probe: probe.cloned(),
+            run: run.cloned(),
+            expect,
+            strict_quota: true,
+            needs_size: true,
             ..Tag::UNTRACKED
         };
         self.provider_body_tagged(message_id, tag).await
@@ -1066,12 +1192,28 @@ impl Client {
         expect: Option<Expect>,
         demand: &Demand,
     ) -> Result<Body, Error> {
+        self.provider_stream_body_ramping(message_id, probe, progress, expect, demand, false)
+            .await
+    }
+
+    /// Like [`Self::provider_stream_body`], marking open-ended read-ahead still in its
+    /// initial ramp so provider pools cap per-connection wire depth until promoted.
+    pub async fn provider_stream_body_ramping(
+        &self,
+        message_id: &str,
+        probe: Option<&Probe>,
+        progress: Option<&Progress>,
+        expect: Option<Expect>,
+        demand: &Demand,
+        ramping: bool,
+    ) -> Result<Body, Error> {
         let tag = Tag {
             workload: Workload::Stream,
             probe: probe.cloned(),
             progress: progress.cloned(),
             expect,
             demand: Some(demand.clone()),
+            ramping,
             ..Tag::UNTRACKED
         };
         self.provider_body_tagged(message_id, tag).await
@@ -1091,7 +1233,7 @@ impl Client {
             workload,
             probe: probe.cloned(),
             expect,
-            remember: false,
+            cache: CachePolicy::SkipMiss,
             ..Tag::UNTRACKED
         };
         self.body_tagged(message_id, tag).await
@@ -1191,7 +1333,7 @@ impl Client {
             }),
             // A drained duplicate never passes the reader's exact-size check.
             sink: None,
-            remember: false,
+            cache: CachePolicy::SkipMiss,
             ..Tag::UNTRACKED
         };
         let admitted = Load::acquire(&self.admitted);
@@ -1220,28 +1362,64 @@ impl Client {
     }
 
     async fn body_tagged(&self, message_id: &str, tag: Tag) -> Result<Body, Error> {
-        let local = match self.repaired(message_id, tag.expect).await {
+        // During import the layout is still a guess. A valid repair at
+        // another range is placement evidence if no provider can match it.
+        let requested = tag.expect.filter(|_| tag.workload != Workload::Queue);
+        let local = match self.repaired(message_id, requested).await {
+            Ok(Some(body)) if tag.expect.is_some_and(|e| !e.admits_body(&body)) => {
+                let mut local = Placement {
+                    offset: body.offset,
+                    len: body.announced,
+                    decoded: Some(body.data.len() as u64),
+                    file_size: body.file_size,
+                    part: body.part,
+                    total: body.total,
+                    provider: 0,
+                    providers: 0,
+                    agree: true,
+                };
+                return self.provider_body_tagged(message_id, tag).await.map_err(
+                    |error| match error {
+                        Error::Placement(mut p) => {
+                            // The framer rejects a wrong offset before decoding.
+                            // In that case only the posted headers can be compared.
+                            if p.decoded.is_none() {
+                                local.decoded = None;
+                            }
+                            p.agree &= same_place(&p, &local);
+                            Error::Placement(p)
+                        }
+                        Error::NotFound => Error::Placement(Box::new(local)),
+                        e if e.is_bad_copy() => Error::Placement(Box::new(local)),
+                        e => e,
+                    },
+                );
+            }
             Ok(Some(body)) => return Ok(body),
             Ok(None) => None,
             Err(error) => Some(error),
         };
-        // A damaged local repair must not hide a provider's copy; report it if none has one.
-        let health = tag.workload == Workload::Health;
+        // A damaged local repair must not hide a provider's copy. If none has one, playback
+        // reports the damage; an import or a check needs the providers' own answer.
+        let playback = tag.workload == Workload::Stream;
         self.provider_body_tagged(message_id, tag)
             .await
             .map_err(|error| match local {
-                Some(Error::DamagedRepair(_)) if health => error,
+                Some(Error::DamagedRepair(_)) if !playback => error,
                 other => other.unwrap_or(error),
             })
     }
 
     async fn provider_body_tagged(&self, message_id: &str, tag: Tag) -> Result<Body, Error> {
         let workload = tag.workload;
+        let cache = tag.cache;
         let body = self
             .request(Command::Body, message_id, tag)
             .await?
             .ok_or(Error::Protocol)?;
-        if let Some(sink) = self.sink.get() {
+        if cache != CachePolicy::SkipBody
+            && let Some(sink) = self.sink.get()
+        {
             sink(message_id, workload, &body, false);
         }
         Ok(body)
@@ -1257,7 +1435,7 @@ impl Client {
     ) -> Result<(), Error> {
         match self.repaired(message_id, None).await {
             Ok(Some(_)) => return Ok(()),
-            Err(Error::DamagedRepair(_)) if workload == Workload::Health => {}
+            Err(Error::DamagedRepair(_)) if workload != Workload::Stream => {}
             // A storage outage is no verdict: a provider may still answer, and its miss
             // must not stand in for the repair that could not be read.
             Err(Error::RepairUnavailable) => {
@@ -1357,6 +1535,8 @@ impl Client {
                 {
                     Err(Error::Unavailable)
                 }
+                // A retired provider is unchecked too, so the answer covers too little.
+                Err(Error::PartialQuota(_)) if retired => Err(Error::QuotaExhausted),
                 other => other,
             };
             if result.is_err()
@@ -1398,10 +1578,18 @@ impl Client {
             Lane::ReadAhead
         };
         let size = base.probe.as_ref().map(|probe| probe.size);
+        let ramping = base.ramping && !base.demand.as_ref().is_some_and(Demand::is_unramped);
+        let query = PreferenceQuery {
+            workload,
+            lane,
+            size,
+            head,
+            avoid: hint.connection,
+            is_hedge,
+            ramping,
+        };
         let mut order: Vec<_> = providers.iter().collect();
-        order.sort_by_cached_key(|entry| {
-            entry.preference(workload, lane, size, head, hint.connection, is_hedge)
-        });
+        order.sort_by_cached_key(|entry| entry.preference(&query));
 
         let mut state = CascadeState::default();
         // When every circuit is open, try them anyway: the fault is likely ours.
@@ -1478,6 +1666,11 @@ impl Client {
                 break;
             }
             state.skipped = false;
+            if base.strict_quota && workload == Workload::Health {
+                // The forced pass checks every provider again, and a quota may have reset.
+                state.unchecked_quotas.clear();
+                state.quota_skipped = false;
+            }
         }
         // A misplaced copy outranks another provider's corrupt one: it is the evidence
         // that the layout and the provider disagree.
@@ -1487,6 +1680,11 @@ impl Client {
             }
             (last, _) => last,
         };
+        // A sibling may have answered after we skipped its exhausted peer.
+        let pending_quota = state
+            .unchecked_quotas
+            .iter()
+            .any(|backbone| backbone.is_none_or(|name| !state.missed.contains(&name)));
         // ponytail: a request that never reached a provider (all skipped) is not
         // counted; give the client its own counter if quota cut-offs need showing.
         let (error, failed_stats) = match last_error {
@@ -1494,12 +1692,16 @@ impl Client {
             Some((error, stats)) if error.is_bad_copy() && (state.skipped || state.failed) => {
                 (Error::Unavailable, Some(Arc::clone(stats)))
             }
+            Some((error, _)) if error.is_bad_copy() && pending_quota => {
+                (Error::PartialQuota(Box::new(error)), None)
+            }
             Some((error, stats)) => (error, Some(Arc::clone(stats))),
             None if retired => (Error::Closed, None),
             None if state.skipped => (Error::Unavailable, None),
             None if state.quota_skipped && state.first_miss.is_none() => {
                 (Error::QuotaExhausted, None)
             }
+            None if pending_quota => (Error::PartialQuota(Box::new(Error::NotFound)), None),
             None => (Error::NotFound, None),
         };
         CascadeOutcome {
@@ -1538,7 +1740,7 @@ impl Client {
                     other
                         .provider
                         .pool
-                        .stream_ready(Lane::Blocking, size, avoid)
+                        .stream_ready(Lane::Blocking, size, avoid, false)
                 })
         })
     }
@@ -1565,10 +1767,9 @@ impl Client {
                 .get_or_insert((entry.id, trace::Outcome::NotFound));
             return EntryStep::Continue;
         }
-        // Never forced: a used-up quota is the user's limit, not a fault, so
-        // skipping it does not keep a miss or a corrupt copy inconclusive.
+        // Never force a request past the user's quota.
         if entry.provider.pool.exhausted() {
-            state.quota_skipped = true;
+            state.skip_quota(req.base, backbone);
             return EntryStep::Continue;
         }
         // Never forced either: its pause, not the circuit breaker, paces logins.
@@ -1583,7 +1784,7 @@ impl Client {
         let tag = Tag {
             provider: entry.id,
             stats: Some(Arc::clone(&entry.stats)),
-            sink: Some(Arc::clone(&self.sink)),
+            sink: (req.base.cache != CachePolicy::SkipBody).then(|| Arc::clone(&self.sink)),
             ..req.base.clone()
         };
         let has_peer = req.track_stall
@@ -1638,7 +1839,7 @@ impl Client {
             }
             Guarded::Deferred => return EntryStep::Deferred,
             Guarded::Exhausted => {
-                state.quota_skipped = true;
+                state.skip_quota(req.base, backbone);
                 return EntryStep::Continue;
             }
             // The caller's limit, not the provider's: any attempt drops unrecorded.
@@ -1724,7 +1925,7 @@ impl Client {
         state.failed |= matches!(outcome, Outcome::Failure | Outcome::Fatal);
         if matches!(outcome, Outcome::Miss) {
             state.missed.extend(backbone);
-            if error.is_none() && req.base.remember {
+            if error.is_none() && req.base.cache != CachePolicy::SkipMiss {
                 self.missing.insert(group, req.message_id);
             }
         }
@@ -1773,6 +1974,9 @@ struct CascadeState<'a> {
     last_error: Option<(Error, &'a Arc<Stats>)>,
     skipped: bool,
     quota_skipped: bool,
+    /// Backbones skipped for a quota, under [`Tag::strict_quota`] only. A sibling's
+    /// answer covers its backbone. A provider without a backbone stands alone.
+    unchecked_quotas: Vec<Option<&'a str>>,
     /// Some attempt ended in a provider failure rather than an answer.
     failed: bool,
     /// The first provider that missed or failed, for rescue counts.
@@ -1781,6 +1985,15 @@ struct CascadeState<'a> {
     missed: Vec<&'a str>,
     /// Copies posted somewhere other than the caller expects, merged across providers.
     placed: Option<(Box<Placement>, &'a Arc<Stats>)>,
+}
+
+impl<'a> CascadeState<'a> {
+    fn skip_quota(&mut self, tag: &Tag, backbone: Option<&'a str>) {
+        self.quota_skipped = true;
+        if tag.strict_quota {
+            self.unchecked_quotas.push(backbone);
+        }
+    }
 }
 
 struct CascadeOutcome {

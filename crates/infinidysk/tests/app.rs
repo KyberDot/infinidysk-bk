@@ -2215,6 +2215,7 @@ async fn support_pack_holds_diagnostics_without_secrets() {
         "traces/index.json",
         "traces/fuse-ops.json",
         "status/resources.json",
+        "status/runtime.json",
         "status/memory.json",
     ] {
         assert!(zip.by_name(name).is_ok(), "{name}");
@@ -2234,11 +2235,14 @@ async fn support_pack_holds_diagnostics_without_secrets() {
         serde_json::from_str(&text).unwrap()
     };
     let manifest = json(&mut zip, "manifest.json");
-    assert_eq!(manifest["pack_version"], 3);
+    assert_eq!(manifest["pack_version"], 4);
     assert!(manifest["generated_unix_ms"].as_u64().unwrap() > 0);
     let resources = json(&mut zip, "status/resources.json");
     assert_eq!(resources["sample_every_ms"], 2000);
     assert!(resources["samples"].is_array());
+    let runtime = json(&mut zip, "status/runtime.json");
+    assert_eq!(runtime["sample_every_ms"], 2000);
+    assert!(runtime["samples"].is_array());
     let memory = json(&mut zip, "status/memory.json");
     assert!(memory["subsystems"]["decoding_articles_bytes"].is_u64());
     assert!(memory["idle_trims"]["recent"].is_array());
@@ -3462,6 +3466,83 @@ async fn a_proxy_patch_changes_only_the_proxy_and_refuses_a_stale_revision() {
     server.await.unwrap().unwrap();
 }
 
+/// PAR2 is off on a fresh install, but queued jobs can still be cancelled, by file or by
+/// job ID. A cancel stops only the chosen job, and a repeated cancel is accepted.
+#[tokio::test]
+async fn queued_par2_jobs_stay_cancellable_with_par2_off() {
+    use infinidysk_core::BlobId;
+    use infinidysk_db::{Db, repair::Owner};
+
+    let home = ShutdownTempDir::new("par2-cancel");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (addr, cancel, server, database_url) = launch_at(
+            home.0.join("app.sqlite"),
+            None,
+            [
+                ("INFINIDYSK__MOUNT__FUSE", "false".to_owned()),
+                ("INFINIDYSK__HEALTH__ENABLED", "false".to_owned()),
+                ("INFINIDYSK__UPDATE__CHECK", "false".to_owned()),
+            ],
+            false,
+        )
+        .await;
+        // Answering means the server finished its migrations.
+        let (code, body) = send(addr, &admin_request("GET", "/api/v1/health/par2", "")).await;
+        assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+        let par2: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(par2["enabled"], false);
+
+        let db = Db::connect(&database_url).await.unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        for (name, verify, by_job) in [
+            ("repair-by-file.bin", false, false),
+            ("verify-by-file.bin", true, false),
+            ("repair-by-job.bin", false, true),
+            ("verify-by-job.bin", true, true),
+        ] {
+            let mut item = Item::child(&content, name, ItemKind::NzbFile).unwrap();
+            let (nzb, meta) = (BlobId::new(), BlobId::new());
+            item.nzb_blob = Some(nzb);
+            item.meta_blob = Some(meta);
+            let id = item.id;
+            let owner = Owner::Item(id);
+            db.insert(&[item], &[(nzb, b"nzb"), (meta, b"meta")])
+                .await
+                .unwrap();
+            let target = db.request_par2(owner, verify, 10).await.unwrap().unwrap();
+            let other = db.request_par2(owner, !verify, 10).await.unwrap().unwrap();
+            let path = match (by_job, verify) {
+                (true, _) => format!("/api/v1/health/par2-jobs/{target}"),
+                (false, false) => format!("/api/v1/files/{id}/par2"),
+                (false, true) => format!("/api/v1/files/{id}/verify"),
+            };
+            let delete = admin_request("DELETE", &path, "");
+
+            // Before the cancel, after it, and after a repeat.
+            for (state, reason) in [(0, ""), (6, "cancelled"), (6, "cancelled")] {
+                if state == 6 {
+                    let code = status(addr, &delete).await;
+                    assert_eq!(code, "HTTP/1.1 204 No Content", "{name}");
+                }
+                let job = db.par2_result(owner, verify).await.unwrap().unwrap();
+                assert_eq!((job.id, job.state), (target, state), "{name}");
+                assert_eq!(job.reason, reason, "{name}");
+                assert_eq!((job.attempts, job.started_at), (0, None), "{name}");
+                let job = db.par2_result(owner, !verify).await.unwrap().unwrap();
+                assert_eq!((job.id, job.state), (other, 0), "{name}");
+                assert_eq!(job.updated_at, 10, "{name}");
+                assert_eq!((job.attempts, job.started_at), (0, None), "{name}");
+            }
+        }
+
+        db.close().await;
+        cancel.cancel();
+        server.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 /// Adds `n` files that need action in one download folder, oldest first.
 async fn files_that_need_action(db: &infinidysk_db::Db, n: i64) -> Vec<ItemId> {
     use infinidysk_db::{HealthState, HealthStatus, Recheck};
@@ -3990,6 +4071,73 @@ async fn sab_server_stats_reads_the_wired_metrics_store() {
     server.await.unwrap().unwrap();
 }
 
+/// PAR2 repair is off by default, but a start still settles the claims a crash left open.
+#[tokio::test]
+async fn startup_settles_interrupted_repair_claims_with_par2_off() {
+    use infinidysk_core::BlobId;
+    use infinidysk_db::{Db, repair::Owner};
+
+    let root = ShutdownTempDir::new("par2-interrupted");
+    let path = root.0.join("app.sqlite");
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut item = Item::child(&parent, "source.bin", ItemKind::NzbFile).unwrap();
+    let (nzb, meta) = (BlobId::new(), BlobId::new());
+    item.nzb_blob = Some(nzb);
+    item.meta_blob = Some(meta);
+    db.insert(&[item.clone()], &[(nzb, b"nzb"), (meta, b"meta")])
+        .await
+        .unwrap();
+    let mut claims = Vec::new();
+    for verify in [false, true] {
+        db.request_par2(Owner::Item(item.id), verify, 10)
+            .await
+            .unwrap()
+            .unwrap();
+        claims.push(
+            db.claim_par2_lane(10, verify, false)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    db.close().await;
+
+    let (addr, cancel, server, url) = launch_at(
+        path,
+        None,
+        [
+            ("INFINIDYSK__MOUNT__FUSE", "false".to_owned()),
+            ("INFINIDYSK__HEALTH__ENABLED", "false".to_owned()),
+        ],
+        false,
+    )
+    .await;
+    let request = admin_request("GET", "/api/v1/status", "");
+    let code = tokio::time::timeout(Duration::from_secs(30), status(addr, &request))
+        .await
+        .unwrap();
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    let db = Db::connect(&url).await.unwrap();
+    let jobs = db.par2_jobs().await.unwrap();
+    assert_eq!(jobs.len(), claims.len(), "startup queues no new work");
+    for claim in claims {
+        let job = jobs.iter().find(|job| job.id == claim.id).unwrap();
+        assert_eq!((job.state, job.attempts, job.started_at), (4, 0, None));
+        // One step closes the old claim; a second would be a new one.
+        assert_eq!(job.claim_generation, claim.claim_generation + 1);
+    }
+    db.close().await;
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(30), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 struct ShutdownTempDir(std::path::PathBuf);
 
 impl ShutdownTempDir {
@@ -4123,14 +4271,20 @@ async fn graceful_restart_during_webdav_playback_keeps_unread_observation_window
         got += n;
     }
     assert!(initial.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    let active_task = tokio::spawn(async move {
-        let mut total = got;
-        let mut buf = [0_u8; 16 * 1024];
-        loop {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            match active.read(&mut buf).await {
-                Ok(0) | Err(_) => return total,
-                Ok(n) => total += n,
+    let draining = Arc::new(AtomicBool::new(false));
+    let active_task = tokio::spawn({
+        let draining = Arc::clone(&draining);
+        async move {
+            let mut total = got;
+            let mut buf = [0_u8; 16 * 1024];
+            loop {
+                if !draining.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                match active.read(&mut buf).await {
+                    Ok(0) | Err(_) => return total,
+                    Ok(n) => total += n,
+                }
             }
         }
     });
@@ -4183,6 +4337,9 @@ async fn graceful_restart_during_webdav_playback_keeps_unread_observation_window
         .unwrap();
     assert_eq!(exit, Exit::Restart);
 
+    // Drain bytes already buffered in the kernel loopback socket without the 50 ms trickle
+    // sleep; we still assert EOF arrives and the stream was cut short before all 8 MiB.
+    draining.store(true, Ordering::Release);
     let active_bytes = tokio::time::timeout(Duration::from_secs(5), active_task)
         .await
         .expect("active playback connection ended")
